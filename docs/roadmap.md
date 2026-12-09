@@ -21,7 +21,7 @@ Các điều khiển nằm ngay dưới thanh volume trong popup mở bằng chu
 | --- | --- | --- | --- | --- |
 | Gain Level | Hai `writeReg`, địa chỉ `0x60` rồi `0x62` | `0x08` | Low `00`, Mid `20`, High `31` | v0.2.0 |
 | Output Mode | Như gain | `0x0B` | Normal `1C`, Boost `1E` | v0.3.0 |
-| Digital Filter | Như gain, channel 0 | `0x09` | Fast `42`, Slow `82`, LD Fast `02`, LD Slow `C2`, NOS `22` | v0.3.0 |
+| Digital Filter | Như gain, channel 0 | `0x09` | Fast `42`, Slow `C2`, LD Fast `02`, LD Slow `82`, NOS `22`. Web xếp thứ tự Fast, LD Slow, LD Fast, Slow, NOS | v0.3.0 |
 | Channel Balance | Lệch mã suy hao volume trái/phải qua `computeChannelHw` | `0x10`/`0x11` và các lệnh volume | L10 đến R10, điểm giữa 0-0 | v0.5.0 |
 | Eco Mode | `writeCustomReg` lệnh `0x19`, rồi `writeReg2` tới `0xA2` thanh ghi `0x12` | `0x12` | Off `00`, On `20` | v0.6.0 |
 
