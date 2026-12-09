@@ -22,6 +22,7 @@ const REMOVE_OLD_STARTUP: usize = 4;
 const HID_ERROR: usize = 5;
 const DAC_SETTINGS: usize = 6;
 const VOLUME_HOTKEYS: usize = 7;
+const CHANGE_HOTKEYS: usize = 8;
 
 pub struct Tray {
     hwnd: HWND,
@@ -218,6 +219,12 @@ impl Tray {
                     }
                 }
             }
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CHANGE_HOTKEYS,
+                w!("Change Hotkeys\u{2026}"),
+            );
             if hid_error.is_some() {
                 let _ = AppendMenuW(menu, MF_STRING, HID_ERROR, w!("DAC Error Details"));
             }
@@ -255,12 +262,13 @@ impl Tray {
             .0 as usize;
             let _ = DestroyMenu(menu);
             let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-            if selected != DAC_SETTINGS {
+            if !matches!(selected, DAC_SETTINGS | CHANGE_HOTKEYS) {
                 let _ = Shell_NotifyIconW(NIM_SETFOCUS, &self.data());
             }
             match selected {
                 DAC_SETTINGS => app.show(anchor),
                 RESCAN => app.rescan(),
+                CHANGE_HOTKEYS => app.open_hotkey_dialog(),
                 VOLUME_HOTKEYS => {
                     let enable = !hotkey_state.config.enabled;
                     if let Err(error) = app.hotkeys.set_enabled(enable) {

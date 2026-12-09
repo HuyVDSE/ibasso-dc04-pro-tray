@@ -1,3 +1,4 @@
+mod hotkey_dialog;
 mod hotkeys;
 mod osd;
 mod popup;
@@ -34,6 +35,7 @@ struct App {
     osd: Osd,
     icon: tray::Tray,
     hotkeys: hotkeys::Hotkeys,
+    hotkey_dialog: hotkey_dialog::HotkeyDialog,
     taskbar_created: u32,
     notification: HDEVNOTIFY,
 }
@@ -63,7 +65,7 @@ pub fn run() -> windows::core::Result<()> {
         }
         InitCommonControlsEx(&INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_BAR_CLASSES,
+            dwICC: ICC_BAR_CLASSES | ICC_HOTKEY_CLASS,
         })
         .ok()?;
 
@@ -94,6 +96,7 @@ pub fn run() -> windows::core::Result<()> {
         )?;
         let popup = Popup::new(hwnd, module)?;
         let osd = Osd::new(module)?;
+        let hotkey_dialog = hotkey_dialog::HotkeyDialog::new(module)?;
         let icon = tray::Tray::new(hwnd, module)?;
         let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
         if taskbar_created == 0 {
@@ -123,6 +126,7 @@ pub fn run() -> windows::core::Result<()> {
             osd,
             icon,
             hotkeys,
+            hotkey_dialog,
             taskbar_created,
             notification,
         });
@@ -137,6 +141,7 @@ pub fn run() -> windows::core::Result<()> {
                 -1 => break Err(windows::core::Error::from_thread()),
                 0 => break Ok(()),
                 _ if app.popup.handle_message(&app, &message) => {}
+                _ if app.hotkey_dialog.handle_message(&message) => {}
                 _ => {
                     let _ = TranslateMessage(&message);
                     DispatchMessageW(&message);
@@ -186,6 +191,10 @@ impl App {
     fn rescan(&self) {
         self.worker.rescan();
         self.render();
+    }
+
+    fn open_hotkey_dialog(&self) {
+        self.hotkey_dialog.open(self);
     }
 }
 
@@ -287,6 +296,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 let _ = DestroyWindow(hwnd);
             },
             WM_DESTROY => {
+                app.hotkey_dialog.close();
                 app.hotkeys.unregister();
                 app.icon.remove();
                 unsafe {

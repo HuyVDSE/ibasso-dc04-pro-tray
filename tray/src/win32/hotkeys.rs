@@ -24,6 +24,12 @@ pub enum Registration {
     Failed(#[allow(dead_code)] String),
 }
 
+#[derive(Debug)]
+pub enum SetKeysError {
+    Conflict(Vec<(Hotkey, Registration)>),
+    Save(windows::core::Error),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HotkeyState {
     pub config: HotkeyConfig,
@@ -60,6 +66,40 @@ pub fn save_enabled(enabled: bool) -> Result<()> {
             None,
             REG_DWORD,
             Some(&value.to_le_bytes()),
+        )
+        .ok()
+    }
+}
+
+pub fn save_keys(up: Hotkey, down: Hotkey) -> Result<()> {
+    let mut key = Key(HKEY::default());
+    unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            KEY_PATH,
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut key.0,
+            None,
+        )
+        .ok()?;
+        RegSetValueExW(
+            key.0,
+            VOLUME_UP_VALUE,
+            None,
+            REG_DWORD,
+            Some(&up.to_dword().to_le_bytes()),
+        )
+        .ok()?;
+        RegSetValueExW(
+            key.0,
+            VOLUME_DOWN_VALUE,
+            None,
+            REG_DWORD,
+            Some(&down.to_dword().to_le_bytes()),
         )
         .ok()
     }
@@ -127,6 +167,44 @@ impl Hotkeys {
         save_enabled(enabled)?;
         self.state.borrow_mut().config.enabled = enabled;
         self.apply();
+        Ok(())
+    }
+
+    pub fn set_keys(&self, up: Hotkey, down: Hotkey) -> std::result::Result<(), SetKeysError> {
+        let enabled = self.state.borrow().config.enabled;
+        if !enabled {
+            save_keys(up, down).map_err(SetKeysError::Save)?;
+            let mut state = self.state.borrow_mut();
+            state.config.up = up;
+            state.config.down = down;
+            return Ok(());
+        }
+
+        self.unregister();
+        let up_reg = self.register_one(ID_VOLUME_UP, up);
+        let down_reg = self.register_one(ID_VOLUME_DOWN, down);
+        let mut conflicts = Vec::new();
+        if up_reg != Registration::Registered {
+            conflicts.push((up, up_reg));
+        }
+        if down_reg != Registration::Registered {
+            conflicts.push((down, down_reg));
+        }
+        if !conflicts.is_empty() {
+            self.apply();
+            return Err(SetKeysError::Conflict(conflicts));
+        }
+
+        if let Err(error) = save_keys(up, down) {
+            self.apply();
+            return Err(SetKeysError::Save(error));
+        }
+
+        let mut state = self.state.borrow_mut();
+        state.config.up = up;
+        state.config.down = down;
+        state.up = Some(Registration::Registered);
+        state.down = Some(Registration::Registered);
         Ok(())
     }
 

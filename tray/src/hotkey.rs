@@ -5,6 +5,11 @@ pub const MOD_CONTROL: u32 = 0x0002;
 pub const MOD_SHIFT: u32 = 0x0004;
 pub const MOD_WIN: u32 = 0x0008;
 
+pub const HOTKEYF_SHIFT: u8 = 0x01;
+pub const HOTKEYF_CONTROL: u8 = 0x02;
+pub const HOTKEYF_ALT: u8 = 0x04;
+pub const HOTKEYF_EXT: u8 = 0x08;
+
 const VALID_MODIFIERS: u32 = MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN;
 
 const VK_SHIFT: u16 = 0x10;
@@ -53,10 +58,58 @@ impl Hotkey {
         Some(Self { modifiers, vk })
     }
 
-    #[allow(dead_code)]
     pub fn to_dword(self) -> u32 {
         (self.modifiers << 16) | u32::from(self.vk)
     }
+
+    pub fn from_hotkey_control(value: u16) -> Self {
+        let vk = value & 0x00FF;
+        let flags = (value >> 8) as u8;
+        let mut modifiers = 0;
+        if flags & HOTKEYF_SHIFT != 0 {
+            modifiers |= MOD_SHIFT;
+        }
+        if flags & HOTKEYF_CONTROL != 0 {
+            modifiers |= MOD_CONTROL;
+        }
+        if flags & HOTKEYF_ALT != 0 {
+            modifiers |= MOD_ALT;
+        }
+        Self { modifiers, vk }
+    }
+
+    pub fn to_hotkey_control(self) -> u16 {
+        let mut flags = 0_u8;
+        if self.modifiers & MOD_SHIFT != 0 {
+            flags |= HOTKEYF_SHIFT;
+        }
+        if self.modifiers & MOD_CONTROL != 0 {
+            flags |= HOTKEYF_CONTROL;
+        }
+        if self.modifiers & MOD_ALT != 0 {
+            flags |= HOTKEYF_ALT;
+        }
+        if is_extended_vk(self.vk) {
+            flags |= HOTKEYF_EXT;
+        }
+        (u16::from(flags) << 8) | (self.vk & 0x00FF)
+    }
+}
+
+fn is_extended_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        VK_UP
+            | VK_DOWN
+            | VK_LEFT
+            | VK_RIGHT
+            | VK_PRIOR
+            | VK_NEXT
+            | VK_HOME
+            | VK_END
+            | VK_INSERT
+            | VK_DELETE
+    )
 }
 
 fn is_modifier_vk(vk: u16) -> bool {
@@ -237,5 +290,60 @@ mod tests {
         let dup = HotkeyConfig::from_raw(Some(1), Some(same), Some(same));
         assert_eq!(dup.up, Hotkey::VOLUME_UP_DEFAULT);
         assert_eq!(dup.down, Hotkey::VOLUME_DOWN_DEFAULT);
+    }
+
+    #[test]
+    fn hotkey_control_conversion_matches_expected_values() {
+        assert_eq!(Hotkey::VOLUME_UP_DEFAULT.to_hotkey_control(), 0x0E26);
+        assert_eq!(
+            Hotkey::from_hotkey_control(0x0E26),
+            Hotkey::VOLUME_UP_DEFAULT
+        );
+
+        let ctrl_shift_f12 = Hotkey {
+            modifiers: MOD_CONTROL | MOD_SHIFT,
+            vk: 0x7B,
+        };
+        assert_eq!(ctrl_shift_f12.to_hotkey_control(), 0x037B);
+        assert_eq!(Hotkey::from_hotkey_control(0x037B), ctrl_shift_f12);
+
+        // Reading ignores HOTKEYF_EXT regardless of whether the key is extended.
+        assert_eq!(
+            Hotkey::from_hotkey_control((u16::from(HOTKEYF_CONTROL | HOTKEYF_EXT) << 8) | 0x41),
+            Hotkey {
+                modifiers: MOD_CONTROL,
+                vk: 0x41,
+            }
+        );
+
+        // Extended keys set HOTKEYF_EXT on write and round-trip cleanly.
+        for vk in [
+            VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_PRIOR, VK_NEXT, VK_HOME, VK_END, VK_INSERT,
+            VK_DELETE,
+        ] {
+            let hk = Hotkey {
+                modifiers: MOD_ALT | MOD_SHIFT,
+                vk,
+            };
+            let raw = hk.to_hotkey_control();
+            assert_ne!(((raw >> 8) as u8) & HOTKEYF_EXT, 0);
+            assert_eq!(Hotkey::from_hotkey_control(raw), hk);
+        }
+
+        // Round-trip for combinations without MOD_WIN.
+        for modifiers in [
+            MOD_CONTROL,
+            MOD_ALT,
+            MOD_SHIFT,
+            MOD_CONTROL | MOD_ALT,
+            MOD_CONTROL | MOD_SHIFT,
+            MOD_ALT | MOD_SHIFT,
+            MOD_CONTROL | MOD_ALT | MOD_SHIFT,
+        ] {
+            for vk in [b'A' as u16, 0x70, VK_UP, VK_DOWN, VK_ADD, VK_DELETE] {
+                let hk = Hotkey { modifiers, vk };
+                assert_eq!(Hotkey::from_hotkey_control(hk.to_hotkey_control()), hk);
+            }
+        }
     }
 }
