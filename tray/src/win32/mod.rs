@@ -155,10 +155,10 @@ impl App {
     }
 
     fn render(&self) {
-        let snapshot = self.worker.snapshot();
-        self.popup.render(snapshot);
-        self.popup.render_settings(self.worker.settings_snapshot());
-        self.icon.update(snapshot);
+        let view = self.worker.view();
+        self.popup.render(view.volume);
+        self.popup.render_settings(view.settings);
+        self.icon.update(view.volume);
     }
 
     fn hide(&self) {

@@ -168,12 +168,10 @@ impl Tray {
         let anchor = self.anchor(cursor);
         let startup = startup::Startup::current_exe()
             .and_then(|setting| setting.state().map(|state| (setting, state)));
-        let hid_error = app.worker.last_error().or_else(|| {
-            app.worker
-                .settings_snapshot()
-                .error
-                .map(|(_, detail)| detail)
-        });
+        let view = app.worker.view();
+        let hid_error = view
+            .last_error
+            .or_else(|| view.settings.error.map(|(_, detail)| detail));
         let version = wide(concat!("iBasso DC04 Pro Tray v", env!("CARGO_PKG_VERSION")));
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {

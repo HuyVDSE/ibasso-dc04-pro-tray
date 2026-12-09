@@ -35,13 +35,38 @@ impl Snapshot {
     }
 }
 
+/// The last setting of each kind that received both matching replies in this session.
+/// These are values the app sent, not DAC readback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LastSent {
+    gain: Option<GainLevel>,
+    output: Option<OutputMode>,
+    filter: Option<DigitalFilter>,
+}
+
+impl LastSent {
+    pub fn get(&self, kind: SettingKind) -> Option<DacSetting> {
+        match kind {
+            SettingKind::Gain => self.gain.map(DacSetting::Gain),
+            SettingKind::OutputMode => self.output.map(DacSetting::OutputMode),
+            SettingKind::Filter => self.filter.map(DacSetting::Filter),
+        }
+    }
+
+    pub fn record(&mut self, setting: DacSetting) {
+        match setting {
+            DacSetting::Gain(level) => self.gain = Some(level),
+            DacSetting::OutputMode(mode) => self.output = Some(mode),
+            DacSetting::Filter(filter) => self.filter = Some(filter),
+        }
+    }
+}
+
 pub struct SettingsSnapshot {
     pub epoch: u64,
     pub status: Status,
     pub requested: Option<DacSetting>,
-    pub last_gain: Option<GainLevel>,
-    pub last_output: Option<OutputMode>,
-    pub last_filter: Option<DigitalFilter>,
+    pub last_sent: LastSent,
     pub error: Option<(SettingKind, String)>,
 }
 
@@ -51,13 +76,18 @@ impl SettingsSnapshot {
     }
 }
 
+/// Everything the UI renders, taken under one lock so all parts share one epoch.
+pub struct View {
+    pub volume: Snapshot,
+    pub settings: SettingsSnapshot,
+    pub last_error: Option<String>,
+}
+
 #[derive(Default)]
 struct SettingsState {
     pending: Option<DacSetting>,
     requested: Option<DacSetting>,
-    last_gain: Option<GainLevel>,
-    last_output: Option<OutputMode>,
-    last_filter: Option<DigitalFilter>,
+    last_sent: LastSent,
     error: Option<(SettingKind, String)>,
 }
 
@@ -92,9 +122,7 @@ impl State {
         self.invalidate_volume(status);
         self.settings.pending = None;
         self.settings.requested = None;
-        self.settings.last_gain = None;
-        self.settings.last_output = None;
-        self.settings.last_filter = None;
+        self.settings.last_sent = LastSent::default();
         // Keep the previous write error available after reconnect or a successful read.
     }
 
@@ -110,11 +138,57 @@ impl State {
             epoch: self.snapshot.epoch,
             status: self.snapshot.status,
             requested: self.settings.requested,
-            last_gain: self.settings.last_gain,
-            last_output: self.settings.last_output,
-            last_filter: self.settings.last_filter,
+            last_sent: self.settings.last_sent,
             error: self.settings.error.clone(),
         }
+    }
+
+    fn view(&self) -> View {
+        View {
+            volume: self.snapshot,
+            settings: self.settings_snapshot(),
+            last_error: self.last_error.clone(),
+        }
+    }
+
+    /// Pick the next transaction for the worker, or say how long to wait.
+    /// `epoch` is the session the worker's handle belongs to.
+    fn next(&mut self, epoch: &mut u64, has_device: bool, now: Instant, due: Instant) -> Next {
+        if self.stop {
+            return Next::Stop;
+        }
+        if *epoch != self.snapshot.epoch {
+            // An explicit rescan invalidates the handle even if the same path reappears.
+            *epoch = self.snapshot.epoch;
+            return Next::Run(Work::Open);
+        }
+        if !has_device {
+            // Writes are only accepted while a handle is open. If one is still queued,
+            // drop it so a later handle in this epoch never sends it.
+            self.pending = None;
+            self.snapshot.requested = None;
+            self.settings.pending = None;
+            self.settings.requested = None;
+            return if now >= due {
+                Next::Run(Work::Open)
+            } else {
+                Next::Wait(Some(due - now))
+            };
+        }
+        if let Some(setting) = self.settings.pending.take() {
+            return Next::Run(Work::WriteSetting(setting));
+        }
+        if let Some(step) = self.pending.take() {
+            return Next::Run(Work::Write(step));
+        }
+        if !self.visible {
+            return Next::Wait(None);
+        }
+        if self.refresh || now >= due {
+            self.refresh = false;
+            return Next::Run(Work::Read);
+        }
+        Next::Wait(Some(due - now))
     }
 
     fn submit_setting(&mut self, epoch: u64, setting: DacSetting) -> bool {
@@ -149,11 +223,7 @@ impl State {
             }
             Ok(Completed::Setting(setting)) => {
                 self.settings.requested = None;
-                match setting {
-                    DacSetting::Gain(level) => self.settings.last_gain = Some(level),
-                    DacSetting::OutputMode(mode) => self.settings.last_output = Some(mode),
-                    DacSetting::Filter(filter) => self.settings.last_filter = Some(filter),
-                }
+                self.settings.last_sent.record(setting);
             }
             Err(error) => {
                 let detail = error.to_string();
@@ -218,16 +288,8 @@ impl Worker {
         })
     }
 
-    pub fn snapshot(&self) -> Snapshot {
-        self.shared.0.lock().unwrap().snapshot
-    }
-
-    pub fn last_error(&self) -> Option<String> {
-        self.shared.0.lock().unwrap().last_error.clone()
-    }
-
-    pub fn settings_snapshot(&self) -> SettingsSnapshot {
-        self.shared.0.lock().unwrap().settings_snapshot()
+    pub fn view(&self) -> View {
+        self.shared.0.lock().unwrap().view()
     }
 
     pub fn submit_setting(&self, epoch: u64, setting: DacSetting) -> bool {
@@ -269,7 +331,7 @@ impl Drop for Worker {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Work {
     Open,
     Read,
@@ -282,6 +344,14 @@ enum Completed {
     Setting(DacSetting),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    Stop,
+    Run(Work),
+    /// Wait for a wake-up, with a timeout when one is due.
+    Wait(Option<Duration>),
+}
+
 fn run((lock, wake): &(Mutex<State>, Condvar), notify: impl Fn()) {
     let mut device: Option<Device> = None;
     let mut epoch = 0;
@@ -290,41 +360,20 @@ fn run((lock, wake): &(Mutex<State>, Condvar), notify: impl Fn()) {
         let work = {
             let mut state = lock.lock().unwrap();
             loop {
-                if state.stop {
-                    return;
-                }
-                if epoch != state.snapshot.epoch {
-                    // An explicit rescan invalidates the handle even if the same path reappears.
-                    epoch = state.snapshot.epoch;
-                    break Work::Open;
-                }
-                if let Some(setting) = state.settings.pending.take() {
-                    break Work::WriteSetting(setting);
-                }
-                if let Some(step) = state.pending.take() {
-                    break Work::Write(step);
-                }
-                let now = Instant::now();
-                if device.is_none() && now >= due {
-                    break Work::Open;
-                }
-                if device.is_some() && state.visible && (state.refresh || now >= due) {
-                    state.refresh = false;
-                    break Work::Read;
-                }
-                state = if device.is_none() || state.visible {
-                    wake.wait_timeout(state, due.saturating_duration_since(now))
-                        .unwrap()
-                        .0
-                } else {
-                    wake.wait(state).unwrap()
+                state = match state.next(&mut epoch, device.is_some(), Instant::now(), due) {
+                    Next::Stop => return,
+                    Next::Run(work) => break work,
+                    Next::Wait(Some(timeout)) => wake.wait_timeout(state, timeout).unwrap().0,
+                    Next::Wait(None) => wake.wait(state).unwrap(),
                 };
             }
         };
 
         let active = || lock.lock().unwrap().active(epoch);
-        let result = match work {
-            Work::Open => {
+        let result = match (work, device.as_ref()) {
+            // `next` only picks these with an open handle. Never send a report without one.
+            (Work::Read | Work::Write(_) | Work::WriteSetting(_), None) => Err(Error::SessionEnded),
+            (Work::Open, _) => {
                 device = None;
                 HidApi::new()
                     .map_err(|source| Error::Hid {
@@ -338,19 +387,11 @@ fn run((lock, wake): &(Mutex<State>, Condvar), notify: impl Fn()) {
                         Ok(Completed::Volume(reading))
                     })
             }
-            Work::Read => device
-                .as_ref()
-                .unwrap()
-                .volume_reading()
-                .map(Completed::Volume),
-            Work::Write(step) => device
-                .as_ref()
-                .unwrap()
-                .set_volume(step, active)
-                .map(Completed::Volume),
-            Work::WriteSetting(setting) => device
-                .as_ref()
-                .unwrap()
+            (Work::Read, Some(device)) => device.volume_reading().map(Completed::Volume),
+            (Work::Write(step), Some(device)) => {
+                device.set_volume(step, active).map(Completed::Volume)
+            }
+            (Work::WriteSetting(setting), Some(device)) => device
                 .set_setting(setting, active, |_, _| {})
                 .map(|()| Completed::Setting(setting)),
         };
@@ -384,6 +425,139 @@ mod tests {
     }
 
     #[test]
+    fn scheduler_reopens_on_epoch_change_and_stops_first() {
+        let now = Instant::now();
+        let mut state = State::new();
+        let mut epoch = 0;
+        ready(&mut state);
+        state.invalidate(Status::Reading);
+        assert_eq!(
+            state.next(&mut epoch, true, now, now),
+            Next::Run(Work::Open)
+        );
+        assert_eq!(epoch, 1);
+
+        state.stop = true;
+        state.invalidate(Status::Reading);
+        assert_eq!(state.next(&mut epoch, true, now, now), Next::Stop);
+        assert_eq!(epoch, 1);
+    }
+
+    #[test]
+    fn scheduler_without_a_handle_waits_then_opens_and_never_writes() {
+        let now = Instant::now();
+        let due = now + RETRY;
+        let mut state = State::new();
+        let mut epoch = 0;
+        ready(&mut state);
+        assert!(state.submit(0, 29));
+        assert!(state.submit_setting(0, DacSetting::Filter(DigitalFilter::Nos)));
+
+        assert_eq!(
+            state.next(&mut epoch, false, now, due),
+            Next::Wait(Some(RETRY))
+        );
+        // A queued write is dropped rather than sent on a later handle.
+        assert_eq!(state.pending, None);
+        assert_eq!(state.snapshot.requested, None);
+        assert_eq!(state.settings.pending, None);
+        assert_eq!(state.settings.requested, None);
+        assert_eq!(
+            state.next(&mut epoch, false, due, due),
+            Next::Run(Work::Open)
+        );
+        assert_eq!(epoch, 0);
+    }
+
+    #[test]
+    fn scheduler_runs_setting_then_volume_write_before_polling() {
+        let now = Instant::now();
+        let mut state = State::new();
+        let mut epoch = 0;
+        ready(&mut state);
+        state.visible = true;
+        let nos = DacSetting::Filter(DigitalFilter::Nos);
+        assert!(state.submit(0, 29));
+        assert!(state.submit_setting(0, nos));
+
+        assert_eq!(
+            state.next(&mut epoch, true, now, now),
+            Next::Run(Work::WriteSetting(nos))
+        );
+        assert_eq!(
+            state.next(&mut epoch, true, now, now),
+            Next::Run(Work::Write(29))
+        );
+        assert_eq!(
+            state.next(&mut epoch, true, now, now),
+            Next::Run(Work::Read)
+        );
+    }
+
+    #[test]
+    fn scheduler_polls_only_while_visible() {
+        let now = Instant::now();
+        let due = now + POLL;
+        let mut state = State::new();
+        let mut epoch = 0;
+        ready(&mut state);
+
+        assert_eq!(state.next(&mut epoch, true, due, due), Next::Wait(None));
+
+        state.visible = true;
+        state.refresh = true;
+        assert_eq!(
+            state.next(&mut epoch, true, now, due),
+            Next::Run(Work::Read)
+        );
+        assert!(!state.refresh);
+        assert_eq!(
+            state.next(&mut epoch, true, now, due),
+            Next::Wait(Some(POLL))
+        );
+        assert_eq!(
+            state.next(&mut epoch, true, due, due),
+            Next::Run(Work::Read)
+        );
+    }
+
+    #[test]
+    fn view_reads_volume_settings_and_error_from_one_state() {
+        let mut state = State::new();
+        ready(&mut state);
+        let gain = DacSetting::Gain(GainLevel::Low);
+        assert!(state.submit_setting(0, gain));
+        assert!(state.complete(0, Work::WriteSetting(gain), Err(Error::Timeout)));
+
+        let view = state.view();
+        assert_eq!(view.volume.epoch, view.settings.epoch);
+        assert_eq!(view.volume.status, view.settings.status);
+        assert_eq!(view.volume.status, Status::Sync);
+        assert!(view.last_error.is_some());
+        assert_eq!(
+            view.settings.error.map(|(kind, _)| kind),
+            Some(SettingKind::Gain)
+        );
+    }
+
+    #[test]
+    fn last_sent_records_each_kind_separately() {
+        let mut last = LastSent::default();
+        last.record(DacSetting::Gain(GainLevel::High));
+        last.record(DacSetting::Filter(DigitalFilter::Slow));
+        last.record(DacSetting::Gain(GainLevel::Low));
+        assert_eq!(
+            last.get(SettingKind::Gain),
+            Some(DacSetting::Gain(GainLevel::Low))
+        );
+        assert_eq!(last.get(SettingKind::OutputMode), None);
+        assert_eq!(
+            last.get(SettingKind::Filter),
+            Some(DacSetting::Filter(DigitalFilter::Slow))
+        );
+    }
+
+    #[test]
     fn gain_lifecycle_tracks_requests_and_only_records_completed_writes() {
         let mut state = State::new();
         assert!(!state.settings_snapshot().can_set());
@@ -391,7 +565,7 @@ mod tests {
         ready(&mut state);
         let initial = state.settings_snapshot();
         assert!(initial.can_set());
-        assert_eq!(initial.last_gain, None);
+        assert_eq!(initial.last_sent.get(SettingKind::Gain), None);
         assert_eq!(state.settings.pending, None);
 
         assert!(state.submit_setting(0, DacSetting::Gain(GainLevel::Mid)));
@@ -401,7 +575,7 @@ mod tests {
         );
         let sending = state.settings_snapshot();
         assert_eq!(sending.requested, Some(DacSetting::Gain(GainLevel::Mid)));
-        assert_eq!(sending.last_gain, None);
+        assert_eq!(sending.last_sent.get(SettingKind::Gain), None);
         assert!(!sending.can_set());
         assert!(!state.submit_setting(0, DacSetting::Gain(GainLevel::Low)));
         assert!(state.complete(
@@ -412,7 +586,10 @@ mod tests {
         let sent = state.settings_snapshot();
         assert!(sent.can_set());
         assert_eq!(sent.requested, None);
-        assert_eq!(sent.last_gain, Some(GainLevel::Mid));
+        assert_eq!(
+            sent.last_sent.get(SettingKind::Gain),
+            Some(DacSetting::Gain(GainLevel::Mid))
+        );
 
         // Volume changes and polling on the same handle leave gain history intact.
         state.confirm(VolumeReading {
@@ -421,9 +598,15 @@ mod tests {
         });
         assert!(!state.snapshot.adjustable());
         assert!(state.settings_snapshot().can_set());
-        assert_eq!(state.settings_snapshot().last_gain, Some(GainLevel::Mid));
+        assert_eq!(
+            state.settings_snapshot().last_sent.get(SettingKind::Gain),
+            Some(DacSetting::Gain(GainLevel::Mid))
+        );
         ready(&mut state);
-        assert_eq!(state.settings_snapshot().last_gain, Some(GainLevel::Mid));
+        assert_eq!(
+            state.settings_snapshot().last_sent.get(SettingKind::Gain),
+            Some(DacSetting::Gain(GainLevel::Mid))
+        );
     }
 
     #[test]
@@ -460,7 +643,7 @@ mod tests {
         assert_eq!(failed.status, Status::Sync);
         assert!(!failed.can_set());
         assert_eq!(failed.requested, None);
-        assert_eq!(failed.last_gain, None);
+        assert_eq!(failed.last_sent.get(SettingKind::Gain), None);
         let (kind, detail) = failed.error.unwrap();
         assert_eq!(kind, SettingKind::Gain);
         assert!(detail.contains("Gain outcome unknown"));
@@ -510,7 +693,10 @@ mod tests {
         );
         state.invalidate(Status::Reading);
         assert!(!state.active(1));
-        assert_eq!(state.settings_snapshot().last_gain, None);
+        assert_eq!(
+            state.settings_snapshot().last_sent.get(SettingKind::Gain),
+            None
+        );
         assert_eq!(state.settings_snapshot().requested, None);
         ready(&mut state);
         assert!(!state.submit_setting(1, DacSetting::Gain(GainLevel::High)));
@@ -527,7 +713,7 @@ mod tests {
         }
         let current = state.settings_snapshot();
         assert_eq!(current.requested, Some(DacSetting::Gain(GainLevel::Mid)));
-        assert_eq!(current.last_gain, None);
+        assert_eq!(current.last_sent.get(SettingKind::Gain), None);
         assert!(current.error.is_none());
         assert!(!current.can_set());
         assert_eq!(
@@ -559,9 +745,12 @@ mod tests {
         assert_eq!(state.settings.pending.take(), Some(boost));
         assert!(state.complete(0, Work::WriteSetting(boost), Ok(Completed::Setting(boost)),));
         let snapshot = state.settings_snapshot();
-        assert_eq!(snapshot.last_output, Some(OutputMode::Boost));
-        assert_eq!(snapshot.last_gain, None);
-        assert_eq!(snapshot.last_filter, None);
+        assert_eq!(
+            snapshot.last_sent.get(SettingKind::OutputMode),
+            Some(DacSetting::OutputMode(OutputMode::Boost))
+        );
+        assert_eq!(snapshot.last_sent.get(SettingKind::Gain), None);
+        assert_eq!(snapshot.last_sent.get(SettingKind::Filter), None);
         assert_eq!(snapshot.requested, None);
         assert!(snapshot.can_set());
     }
@@ -584,9 +773,18 @@ mod tests {
             ));
         }
         let before_error = state.settings_snapshot();
-        assert_eq!(before_error.last_gain, Some(GainLevel::Mid));
-        assert_eq!(before_error.last_output, Some(OutputMode::Normal));
-        assert_eq!(before_error.last_filter, Some(DigitalFilter::Fast));
+        assert_eq!(
+            before_error.last_sent.get(SettingKind::Gain),
+            Some(DacSetting::Gain(GainLevel::Mid))
+        );
+        assert_eq!(
+            before_error.last_sent.get(SettingKind::OutputMode),
+            Some(DacSetting::OutputMode(OutputMode::Normal))
+        );
+        assert_eq!(
+            before_error.last_sent.get(SettingKind::Filter),
+            Some(DacSetting::Filter(DigitalFilter::Fast))
+        );
 
         let filter = DacSetting::Filter(DigitalFilter::Nos);
         assert!(state.submit_setting(0, filter));
@@ -603,9 +801,9 @@ mod tests {
             }),
         ));
         let failed = state.settings_snapshot();
-        assert_eq!(failed.last_gain, None);
-        assert_eq!(failed.last_output, None);
-        assert_eq!(failed.last_filter, None);
+        assert_eq!(failed.last_sent.get(SettingKind::Gain), None);
+        assert_eq!(failed.last_sent.get(SettingKind::OutputMode), None);
+        assert_eq!(failed.last_sent.get(SettingKind::Filter), None);
         let (kind, detail) = failed.error.unwrap();
         assert_eq!(kind, SettingKind::Filter);
         assert!(detail.contains("Digital filter outcome unknown"));
@@ -616,9 +814,9 @@ mod tests {
         state.invalidate(Status::Reading);
         let after = state.settings_snapshot();
         assert_eq!(after.epoch, epoch + 1);
-        assert_eq!(after.last_gain, None);
-        assert_eq!(after.last_output, None);
-        assert_eq!(after.last_filter, None);
+        assert_eq!(after.last_sent.get(SettingKind::Gain), None);
+        assert_eq!(after.last_sent.get(SettingKind::OutputMode), None);
+        assert_eq!(after.last_sent.get(SettingKind::Filter), None);
         assert_eq!(after.error, Some((SettingKind::Filter, detail)));
     }
 
@@ -636,7 +834,7 @@ mod tests {
         assert!(!state.complete(0, Work::WriteSetting(boost), Err(Error::Timeout)));
         let snapshot = state.settings_snapshot();
         assert_eq!(snapshot.epoch, 1);
-        assert_eq!(snapshot.last_output, None);
+        assert_eq!(snapshot.last_sent.get(SettingKind::OutputMode), None);
         assert_eq!(snapshot.requested, None);
         assert!(snapshot.error.is_none());
         assert!(snapshot.can_set());

@@ -663,7 +663,7 @@ impl Popup {
             })
         {
             app.worker.submit_setting(epoch, setting);
-            self.render_settings(app.worker.settings_snapshot());
+            self.render_settings(app.worker.view().settings);
         }
     }
 
@@ -790,9 +790,9 @@ impl Popup {
     fn submit(&self, app: &App, epoch: u64, step: u8) {
         if self.visible() && app.worker.submit(epoch, step) {
             self.set_position(step);
-            self.render(app.worker.snapshot());
+            self.render(app.worker.view().volume);
         } else {
-            self.render(app.worker.snapshot());
+            self.render(app.worker.view().volume);
         }
     }
 
@@ -859,11 +859,7 @@ fn setting_label(setting: DacSetting) -> &'static str {
 
 fn setting_status(snapshot: &SettingsSnapshot, kind: SettingKind) -> (String, Ink) {
     let requested = snapshot.requested.filter(|setting| setting.kind() == kind);
-    let last = match kind {
-        SettingKind::Gain => snapshot.last_gain.map(DacSetting::Gain),
-        SettingKind::OutputMode => snapshot.last_output.map(DacSetting::OutputMode),
-        SettingKind::Filter => snapshot.last_filter.map(DacSetting::Filter),
-    };
+    let last = snapshot.last_sent.get(kind);
     let has_error = matches!(snapshot.error, Some((error_kind, _)) if error_kind == kind);
     match (requested, last, snapshot.status) {
         (Some(setting), _, _) => (
@@ -993,6 +989,7 @@ unsafe extern "system" fn slider_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker::LastSent;
     use ibasso_dc04_pro::dc04::VolumeReading;
 
     fn read_status() -> Status {
@@ -1007,9 +1004,7 @@ mod tests {
             epoch: 1,
             status,
             requested: None,
-            last_gain: None,
-            last_output: None,
-            last_filter: None,
+            last_sent: LastSent::default(),
             error: None,
         }
     }
@@ -1046,11 +1041,7 @@ mod tests {
             );
 
             let mut last_sent = base_snapshot(read_status());
-            match setting {
-                DacSetting::Gain(level) => last_sent.last_gain = Some(level),
-                DacSetting::OutputMode(mode) => last_sent.last_output = Some(mode),
-                DacSetting::Filter(filter) => last_sent.last_filter = Some(filter),
-            }
+            last_sent.last_sent.record(setting);
             assert_eq!(
                 setting_status(&last_sent, kind),
                 (format!("Last sent: {label}"), Ink::Secondary)
@@ -1105,9 +1096,13 @@ mod tests {
     fn sending_output_mode_preserves_gain_last_sent() {
         let mut snapshot = base_snapshot(read_status());
         snapshot.requested = Some(DacSetting::OutputMode(OutputMode::Boost));
-        snapshot.last_gain = Some(GainLevel::High);
-        snapshot.last_output = Some(OutputMode::Normal);
-        snapshot.last_filter = Some(DigitalFilter::Nos);
+        snapshot.last_sent.record(DacSetting::Gain(GainLevel::High));
+        snapshot
+            .last_sent
+            .record(DacSetting::OutputMode(OutputMode::Normal));
+        snapshot
+            .last_sent
+            .record(DacSetting::Filter(DigitalFilter::Nos));
 
         assert_eq!(
             setting_status(&snapshot, SettingKind::Gain),
@@ -1126,7 +1121,7 @@ mod tests {
     #[test]
     fn error_in_one_group_does_not_leak_to_other_groups() {
         let mut snapshot = base_snapshot(read_status());
-        snapshot.last_gain = Some(GainLevel::Low);
+        snapshot.last_sent.record(DacSetting::Gain(GainLevel::Low));
         snapshot.error = Some((SettingKind::OutputMode, "io error".into()));
 
         assert_eq!(
