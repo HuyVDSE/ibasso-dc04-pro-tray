@@ -1,6 +1,6 @@
 use hidapi::HidApi;
 use ibasso_dc04_pro::dc04::{
-    self, DacSetting, Device, DigitalFilter, GainLevel, OutputMode, VolumeDownEvent,
+    self, Balance, DacSetting, Device, DigitalFilter, GainLevel, OutputMode, VolumeDownEvent,
 };
 use std::{
     env,
@@ -10,14 +10,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-const USAGE: &str = "Usage: dc04-cli <list | get [--raw] | fpga | volume-down [--unplug-test] | volume-set <1..99> | set-gain <low|mid|high> | set-output <normal|boost> | set-filter <fast|slow|ld-fast|ld-slow|nos> | bench-edge <0|1|100> | --version>\nPrefix get, fpga, set-gain, set-output, or set-filter with --trace to log HID reports to stderr.\nbench-edge is for hardware tests only. Stop playback and unplug headphones first.";
+const USAGE: &str = "Usage: dc04-cli <list | get [--raw] | fpga | volume-down [--unplug-test] | volume-set <1..99> [--balance <c|L1..L10|R1..R10>] | set-balance <c|L1..L10|R1..R10> | set-gain <low|mid|high> | set-output <normal|boost> | set-filter <fast|slow|ld-fast|ld-slow|nos> | bench-edge <0|1|100> | --version>\nPrefix get, fpga, volume-set, set-balance, set-gain, set-output, or set-filter with --trace to log HID reports to stderr.\nbench-edge is for hardware tests only. Stop playback and unplug headphones first.";
 
 enum Command {
     List,
     Get { raw: bool },
     Fpga,
     VolumeDown { unplug_test: bool },
-    VolumeSet(u8),
+    VolumeSet { step: u8, balance: Option<Balance> },
+    SetBalance(Balance),
     SetSetting(DacSetting),
     BenchEdge(u8),
 }
@@ -55,10 +56,20 @@ fn run(command: Command, trace: bool) -> Result<(), Box<dyn Error>> {
             "FPGA version byte: 0x{:02X}",
             Device::open(&api)?.with_hid_trace(trace).fpga_version()?
         ),
-        Command::VolumeSet(step) => {
+        Command::VolumeSet { step, balance } => {
+            let device = Device::open(&api)?.with_hid_trace(trace);
+            let reading = match balance {
+                Some(balance) => device.set_levels(step, balance, |_| true, || true)?,
+                None => device.set_volume(step, || true)?,
+            };
+            println!("Verified: {reading}");
+        }
+        Command::SetBalance(balance) => {
             println!(
                 "Verified: {}",
-                Device::open(&api)?.set_volume(step, || true)?
+                Device::open(&api)?
+                    .with_hid_trace(trace)
+                    .set_balance(balance, || true)?
             );
         }
         Command::SetSetting(setting) => {
@@ -109,67 +120,75 @@ fn run(command: Command, trace: bool) -> Result<(), Box<dyn Error>> {
 }
 
 fn main() -> ExitCode {
-    let mut args = env::args().skip(1).peekable();
-    let trace = args.next_if(|arg| arg == "--trace").is_some();
-    let command = match (args.next().as_deref(), args.next().as_deref(), args.next()) {
-        (Some("-V" | "--version"), None, None) => {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let mut args = raw_args.iter().map(String::as_str).peekable();
+    let trace = args.next_if(|&arg| arg == "--trace").is_some();
+    let rest: Vec<&str> = args.collect();
+    let command = match rest.as_slice() {
+        ["-V" | "--version"] if !trace => {
             println!(concat!("dc04-cli ", env!("CARGO_PKG_VERSION")));
             return ExitCode::SUCCESS;
         }
-        (Some("-h" | "--help"), None, None) => {
+        ["-h" | "--help"] if !trace => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
         }
-        (Some("list"), None, None) => Command::List,
-        (Some("get"), option @ (None | Some("--raw")), None) => Command::Get {
-            raw: option.is_some(),
+        ["list"] => Command::List,
+        ["get"] => Command::Get { raw: false },
+        ["get", "--raw"] => Command::Get { raw: true },
+        ["fpga"] => Command::Fpga,
+        ["volume-down"] => Command::VolumeDown { unplug_test: false },
+        ["volume-down", "--unplug-test"] => Command::VolumeDown { unplug_test: true },
+        ["volume-set", step] => match step.parse::<u8>() {
+            Ok(step) if (dc04::MIN_TARGET..=dc04::MAX_TARGET).contains(&step) => {
+                Command::VolumeSet {
+                    step,
+                    balance: None,
+                }
+            }
+            _ => {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
         },
-        (Some("fpga"), None, None) => Command::Fpga,
-        (Some("volume-down"), option @ (None | Some("--unplug-test")), None) => {
-            Command::VolumeDown {
-                unplug_test: option.is_some(),
+        ["volume-set", step, "--balance", balance] => {
+            match (step.parse::<u8>(), balance.parse::<Balance>()) {
+                (Ok(step), Ok(balance))
+                    if (dc04::MIN_TARGET..=dc04::MAX_TARGET).contains(&step) =>
+                {
+                    Command::VolumeSet {
+                        step,
+                        balance: Some(balance),
+                    }
+                }
+                _ => {
+                    eprintln!("{USAGE}");
+                    return ExitCode::from(2);
+                }
             }
         }
-        (Some("volume-set"), Some(step), None)
-            if step
-                .parse::<u8>()
-                .is_ok_and(|step| (dc04::MIN_TARGET..=dc04::MAX_TARGET).contains(&step)) =>
-        {
-            Command::VolumeSet(step.parse().unwrap())
-        }
-        (Some("bench-edge"), Some(step @ ("0" | "1" | "100")), None) => {
-            Command::BenchEdge(step.parse().unwrap())
-        }
-        (Some("set-gain"), Some("low"), None) => {
-            Command::SetSetting(DacSetting::Gain(GainLevel::Low))
-        }
-        (Some("set-gain"), Some("mid"), None) => {
-            Command::SetSetting(DacSetting::Gain(GainLevel::Mid))
-        }
-        (Some("set-gain"), Some("high"), None) => {
-            Command::SetSetting(DacSetting::Gain(GainLevel::High))
-        }
-        (Some("set-output"), Some("normal"), None) => {
-            Command::SetSetting(DacSetting::OutputMode(OutputMode::Normal))
-        }
-        (Some("set-output"), Some("boost"), None) => {
-            Command::SetSetting(DacSetting::OutputMode(OutputMode::Boost))
-        }
-        (Some("set-filter"), Some("fast"), None) => {
-            Command::SetSetting(DacSetting::Filter(DigitalFilter::Fast))
-        }
-        (Some("set-filter"), Some("slow"), None) => {
-            Command::SetSetting(DacSetting::Filter(DigitalFilter::Slow))
-        }
-        (Some("set-filter"), Some("ld-fast"), None) => {
+        ["set-balance", balance] => match balance.parse::<Balance>() {
+            Ok(balance) => Command::SetBalance(balance),
+            Err(()) => {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
+        },
+        ["bench-edge", step @ ("0" | "1" | "100")] => Command::BenchEdge(step.parse().unwrap()),
+        ["set-gain", "low"] => Command::SetSetting(DacSetting::Gain(GainLevel::Low)),
+        ["set-gain", "mid"] => Command::SetSetting(DacSetting::Gain(GainLevel::Mid)),
+        ["set-gain", "high"] => Command::SetSetting(DacSetting::Gain(GainLevel::High)),
+        ["set-output", "normal"] => Command::SetSetting(DacSetting::OutputMode(OutputMode::Normal)),
+        ["set-output", "boost"] => Command::SetSetting(DacSetting::OutputMode(OutputMode::Boost)),
+        ["set-filter", "fast"] => Command::SetSetting(DacSetting::Filter(DigitalFilter::Fast)),
+        ["set-filter", "slow"] => Command::SetSetting(DacSetting::Filter(DigitalFilter::Slow)),
+        ["set-filter", "ld-fast"] => {
             Command::SetSetting(DacSetting::Filter(DigitalFilter::LowLatencyFast))
         }
-        (Some("set-filter"), Some("ld-slow"), None) => {
+        ["set-filter", "ld-slow"] => {
             Command::SetSetting(DacSetting::Filter(DigitalFilter::LowLatencySlow))
         }
-        (Some("set-filter"), Some("nos"), None) => {
-            Command::SetSetting(DacSetting::Filter(DigitalFilter::Nos))
-        }
+        ["set-filter", "nos"] => Command::SetSetting(DacSetting::Filter(DigitalFilter::Nos)),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -178,7 +197,11 @@ fn main() -> ExitCode {
     if trace
         && !matches!(
             command,
-            Command::Get { .. } | Command::Fpga | Command::SetSetting(_)
+            Command::Get { .. }
+                | Command::Fpga
+                | Command::VolumeSet { .. }
+                | Command::SetBalance(_)
+                | Command::SetSetting(_)
         )
     {
         eprintln!("{USAGE}");

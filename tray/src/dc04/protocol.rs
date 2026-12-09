@@ -1,4 +1,4 @@
-use super::{DacSetting, DigitalFilter, GainLevel, OutputMode};
+use super::{Balance, DacSetting, DigitalFilter, GainLevel, OutputMode};
 
 pub(super) const FPGA_COMMAND: u8 = 0x58;
 pub(super) const VOLUME_COMMAND: u8 = 0x41;
@@ -76,6 +76,18 @@ pub(super) fn volume_step(attenuation: u8) -> u8 {
 
 pub(super) fn volume_code(step: u8) -> u8 {
     VOLUME_TABLE[usize::from(step)]
+}
+
+pub(super) fn channel_codes(step: u8, balance: Balance) -> [u8; 2] {
+    let base = volume_code(step);
+    let offset = balance.offset();
+    if offset > 0 {
+        [base, base.saturating_sub(offset as u8)]
+    } else if offset < 0 {
+        [base.saturating_sub(offset.unsigned_abs()), base]
+    } else {
+        [base, base]
+    }
 }
 
 // Use the DC04 Pro WebHID controller's order: four writes to each DAC
@@ -267,5 +279,21 @@ mod tests {
 
         input[4..6].copy_from_slice(&[0xfe, 0x01]);
         assert!(matching_response(&input, LEFT_VOLUME_STORE).is_none());
+    }
+
+    #[test]
+    fn computes_channel_codes_for_balance_offsets_and_zero_clamping() {
+        let b = |offset| Balance::new(offset).unwrap();
+        assert_eq!(channel_codes(28, Balance::CENTER), [0x5c, 0x5c]);
+        assert_eq!(channel_codes(28, b(-3)), [0x59, 0x5c]);
+        assert_eq!(channel_codes(28, b(3)), [0x5c, 0x59]);
+        assert_eq!(channel_codes(28, b(-10)), [0x52, 0x5c]);
+        assert_eq!(channel_codes(28, b(10)), [0x5c, 0x52]);
+
+        assert_eq!(channel_codes(95, b(10)), [5, 0]);
+        assert_eq!(channel_codes(95, b(-10)), [0, 5]);
+        assert_eq!(channel_codes(1, Balance::CENTER), [0x9b, 0x9b]);
+        assert_eq!(channel_codes(1, b(-3)), [0x98, 0x9b]);
+        assert_eq!(channel_codes(1, b(10)), [0x9b, 0x91]);
     }
 }
