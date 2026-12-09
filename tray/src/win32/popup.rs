@@ -56,7 +56,14 @@ const FILTER_SETTINGS: [DacSetting; 5] = [
     DacSetting::Filter(DigitalFilter::Nos),
 ];
 
-const SETTING_GROUPS: [GroupSpec; 3] = [
+const ECO_SETTINGS: [DacSetting; 2] = [
+    DacSetting::EcoMode(EcoMode::Off),
+    DacSetting::EcoMode(EcoMode::On),
+];
+
+const GROUP_COUNT: usize = 4;
+
+const SETTING_GROUPS: [GroupSpec; GROUP_COUNT] = [
     GroupSpec {
         kind: SettingKind::Gain,
         title: "Gain Level",
@@ -71,6 +78,11 @@ const SETTING_GROUPS: [GroupSpec; 3] = [
         kind: SettingKind::Filter,
         title: "Digital Filter",
         settings: &FILTER_SETTINGS,
+    },
+    GroupSpec {
+        kind: SettingKind::EcoMode,
+        title: "Eco Mode",
+        settings: &ECO_SETTINGS,
     },
 ];
 
@@ -100,7 +112,7 @@ struct Layout {
     volume_value: RECT,
     slider: RECT,
     balance: BalanceLayout,
-    groups: [GroupLayout; 3],
+    groups: [GroupLayout; GROUP_COUNT],
 }
 
 impl Layout {
@@ -231,7 +243,7 @@ pub struct Popup {
     value: HWND,
     slider: HWND,
     balance: BalanceControls,
-    groups: [SettingGroup; 3],
+    groups: [SettingGroup; GROUP_COUNT],
     painter: Painter,
     palette: Cell<Palette>,
     dpi: Cell<u32>,
@@ -317,9 +329,9 @@ impl Popup {
                 displayed: RefCell::new(("Last sent: —".into(), Ink::Secondary)),
             });
         }
-        let groups: [SettingGroup; 3] = groups
+        let groups: [SettingGroup; GROUP_COUNT] = groups
             .try_into()
-            .unwrap_or_else(|_| unreachable!("SETTING_GROUPS has 3 entries"));
+            .unwrap_or_else(|_| unreachable!("SETTING_GROUPS has {GROUP_COUNT} entries"));
         let this = Self {
             hwnd,
             title,
@@ -1225,6 +1237,12 @@ mod tests {
                 "LD Slow",
                 "Digital filter",
             ),
+            (
+                SettingKind::EcoMode,
+                DacSetting::EcoMode(EcoMode::On),
+                "On",
+                "Eco mode",
+            ),
         ];
 
         for (kind, setting, label, prefix) in cases {
@@ -1333,6 +1351,40 @@ mod tests {
         assert_eq!(
             setting_status(&snapshot, SettingKind::Filter),
             ("Last sent: —".into(), Ink::Secondary)
+        );
+        assert_eq!(
+            setting_status(&snapshot, SettingKind::EcoMode),
+            ("Last sent: —".into(), Ink::Secondary)
+        );
+
+        let mut eco_error = base_snapshot(read_status());
+        eco_error.last_sent.record(DacSetting::Gain(GainLevel::Low));
+        eco_error
+            .last_sent
+            .record(DacSetting::OutputMode(OutputMode::Boost));
+        eco_error
+            .last_sent
+            .record(DacSetting::Filter(DigitalFilter::Fast));
+        eco_error.error = Some((SettingKind::EcoMode, "io error".into()));
+
+        assert_eq!(
+            setting_status(&eco_error, SettingKind::Gain),
+            ("Last sent: Low".into(), Ink::Secondary)
+        );
+        assert_eq!(
+            setting_status(&eco_error, SettingKind::OutputMode),
+            ("Last sent: Boost".into(), Ink::Secondary)
+        );
+        assert_eq!(
+            setting_status(&eco_error, SettingKind::Filter),
+            ("Last sent: Fast".into(), Ink::Secondary)
+        );
+        assert_eq!(
+            setting_status(&eco_error, SettingKind::EcoMode),
+            (
+                "Eco mode write failed · Ready to retry".into(),
+                Ink::Warning
+            )
         );
     }
 
@@ -1514,6 +1566,7 @@ mod tests {
                 layout.groups[0].card,
                 layout.groups[1].card,
                 layout.groups[2].card,
+                layout.groups[3].card,
             ];
             for card in cards {
                 assert!(card.left < card.right);
@@ -1602,8 +1655,26 @@ mod tests {
                 }
             }
 
-            let last_card = layout.groups[2].card;
+            let last_card = layout.groups[3].card;
             assert!(last_card.bottom < layout.bounds.bottom);
+            assert!(layout.bounds.bottom <= px(672, dpi));
+        }
+    }
+
+    #[test]
+    fn setting_groups_include_eco_mode_and_match_kinds() {
+        assert_eq!(SETTING_GROUPS[3].kind, SettingKind::EcoMode);
+        assert_eq!(
+            SETTING_GROUPS[3].settings,
+            &[
+                DacSetting::EcoMode(EcoMode::Off),
+                DacSetting::EcoMode(EcoMode::On),
+            ]
+        );
+        for spec in &SETTING_GROUPS {
+            for &setting in spec.settings {
+                assert_eq!(setting.kind(), spec.kind);
+            }
         }
     }
 }
