@@ -76,11 +76,32 @@ impl SettingsSnapshot {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum NudgeOutcome {
+    /// DAC readback after the write (or after the read when already at the edge).
+    Confirmed(u8),
+    /// Channels are unbalanced or outside 1–99; nothing was written.
+    Locked,
+    /// The nudge transaction failed; carries the error text.
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct NudgeFeedback {
+    /// Increments for every published outcome so the UI can show each one once.
+    pub seq: u64,
+    pub outcome: NudgeOutcome,
+}
+
 /// Everything the UI renders, taken under one lock so all parts share one epoch.
 pub struct View {
     pub volume: Snapshot,
     pub settings: SettingsSnapshot,
     pub last_error: Option<String>,
+    #[allow(dead_code)]
+    pub nudge: Option<NudgeFeedback>,
 }
 
 #[derive(Default)]
@@ -96,6 +117,9 @@ struct State {
     settings: SettingsState,
     last_error: Option<String>,
     pending: Option<u8>,
+    pending_nudge: i32,
+    nudge_seq: u64,
+    nudge: Option<NudgeFeedback>,
     visible: bool,
     refresh: bool,
     stop: bool,
@@ -112,6 +136,9 @@ impl State {
             settings: SettingsState::default(),
             last_error: None,
             pending: None,
+            pending_nudge: 0,
+            nudge_seq: 0,
+            nudge: None,
             visible: false,
             refresh: false,
             stop: false,
@@ -131,6 +158,7 @@ impl State {
         self.snapshot.status = status;
         self.snapshot.requested = None;
         self.pending = None;
+        self.pending_nudge = 0;
     }
 
     fn settings_snapshot(&self) -> SettingsSnapshot {
@@ -148,6 +176,7 @@ impl State {
             volume: self.snapshot,
             settings: self.settings_snapshot(),
             last_error: self.last_error.clone(),
+            nudge: self.nudge.clone(),
         }
     }
 
@@ -166,6 +195,7 @@ impl State {
             // Writes are only accepted while a handle is open. If one is still queued,
             // drop it so a later handle in this epoch never sends it.
             self.pending = None;
+            self.pending_nudge = 0;
             self.snapshot.requested = None;
             self.settings.pending = None;
             self.settings.requested = None;
@@ -180,6 +210,11 @@ impl State {
         }
         if let Some(step) = self.pending.take() {
             return Next::Run(Work::Write(step));
+        }
+        if self.pending_nudge != 0 {
+            let delta = self.pending_nudge;
+            self.pending_nudge = 0;
+            return Next::Run(Work::Nudge(delta));
         }
         if !self.visible {
             return Next::Wait(None);
@@ -220,6 +255,14 @@ impl State {
                 if matches!(work, Work::Open) {
                     self.refresh = false;
                 }
+                if matches!(work, Work::Nudge(_)) {
+                    let outcome = if reading.adjustable() {
+                        NudgeOutcome::Confirmed(reading.step())
+                    } else {
+                        NudgeOutcome::Locked
+                    };
+                    self.record_nudge(outcome);
+                }
             }
             Ok(Completed::Setting(setting)) => {
                 self.settings.requested = None;
@@ -229,6 +272,9 @@ impl State {
                 let detail = error.to_string();
                 if let Work::WriteSetting(setting) = work {
                     self.settings.error = Some((setting.kind(), detail.clone()));
+                }
+                if matches!(work, Work::Nudge(_)) {
+                    self.record_nudge(NudgeOutcome::Failed(detail.clone()));
                 }
                 self.last_error = Some(detail);
                 let status = match error {
@@ -245,6 +291,14 @@ impl State {
         true
     }
 
+    fn record_nudge(&mut self, outcome: NudgeOutcome) {
+        self.nudge_seq += 1;
+        self.nudge = Some(NudgeFeedback {
+            seq: self.nudge_seq,
+            outcome,
+        });
+    }
+
     fn submit(&mut self, epoch: u64, step: u8) -> bool {
         if self.stop
             || self.snapshot.epoch != epoch
@@ -254,7 +308,28 @@ impl State {
             return false;
         }
         self.pending = Some(step);
+        self.pending_nudge = 0;
         self.snapshot.requested = Some(step);
+        true
+    }
+
+    fn nudge(&mut self, epoch: u64, delta: i32) -> bool {
+        if self.stop
+            || self.snapshot.epoch != epoch
+            || delta == 0
+            || !matches!(self.snapshot.status, Status::Read(_))
+        {
+            return false;
+        }
+        if let Some(step) = self.pending {
+            let target = i32::from(step)
+                .saturating_add(delta)
+                .clamp(i32::from(MIN_TARGET), i32::from(MAX_TARGET)) as u8;
+            self.pending = Some(target);
+            self.snapshot.requested = Some(target);
+            return true;
+        }
+        self.pending_nudge = self.pending_nudge.saturating_add(delta).clamp(-98, 98);
         true
     }
 
@@ -319,6 +394,15 @@ impl Worker {
         }
         accepted
     }
+
+    #[allow(dead_code)]
+    pub fn nudge(&self, epoch: u64, delta: i32) -> bool {
+        let accepted = self.shared.0.lock().unwrap().nudge(epoch, delta);
+        if accepted {
+            self.shared.1.notify_one();
+        }
+        accepted
+    }
 }
 
 impl Drop for Worker {
@@ -336,6 +420,7 @@ enum Work {
     Open,
     Read,
     Write(u8),
+    Nudge(i32),
     WriteSetting(DacSetting),
 }
 
@@ -350,6 +435,16 @@ enum Next {
     Run(Work),
     /// Wait for a wake-up, with a timeout when one is due.
     Wait(Option<Duration>),
+}
+
+fn nudge_target(reading: VolumeReading, delta: i32) -> Option<u8> {
+    if !reading.adjustable() {
+        return None;
+    }
+    let target = i32::from(reading.step())
+        .saturating_add(delta)
+        .clamp(i32::from(MIN_TARGET), i32::from(MAX_TARGET)) as u8;
+    Some(target)
 }
 
 fn run((lock, wake): &(Mutex<State>, Condvar), notify: impl Fn()) {
@@ -372,7 +467,9 @@ fn run((lock, wake): &(Mutex<State>, Condvar), notify: impl Fn()) {
         let active = || lock.lock().unwrap().active(epoch);
         let result = match (work, device.as_ref()) {
             // `next` only picks these with an open handle. Never send a report without one.
-            (Work::Read | Work::Write(_) | Work::WriteSetting(_), None) => Err(Error::SessionEnded),
+            (Work::Read | Work::Write(_) | Work::Nudge(_) | Work::WriteSetting(_), None) => {
+                Err(Error::SessionEnded)
+            }
             (Work::Open, _) => {
                 device = None;
                 HidApi::new()
@@ -391,6 +488,13 @@ fn run((lock, wake): &(Mutex<State>, Condvar), notify: impl Fn()) {
             (Work::Write(step), Some(device)) => {
                 device.set_volume(step, active).map(Completed::Volume)
             }
+            (Work::Nudge(delta), Some(device)) => device
+                .volume_reading()
+                .and_then(|reading| match nudge_target(reading, delta) {
+                    Some(target) if target != reading.step() => device.set_volume(target, active),
+                    _ => Ok(reading),
+                })
+                .map(Completed::Volume),
             (Work::WriteSetting(setting), Some(device)) => device
                 .set_setting(setting, active, |_, _| {})
                 .map(|()| Completed::Setting(setting)),
@@ -882,5 +986,293 @@ mod tests {
             assert_eq!(state.pending, None);
             assert!(!state.submit(state.snapshot.epoch, 28));
         }
+    }
+
+    #[test]
+    fn nudge_target_clamps_range_and_rejects_unadjustable_readings() {
+        let mid = VolumeReading {
+            reg_10: 0x5c,
+            reg_11: 0x5c,
+        };
+        assert_eq!(mid.step(), 28);
+        assert_eq!(nudge_target(mid, 1), Some(29));
+        assert_eq!(nudge_target(mid, -1), Some(27));
+        assert_eq!(nudge_target(mid, 5), Some(33));
+
+        let low = VolumeReading {
+            reg_10: 150,
+            reg_11: 150,
+        };
+        assert_eq!(low.step(), 2);
+        assert_eq!(nudge_target(low, -5), Some(MIN_TARGET));
+
+        let high = VolumeReading {
+            reg_10: 2,
+            reg_11: 2,
+        };
+        assert_eq!(high.step(), 98);
+        assert_eq!(nudge_target(high, 5), Some(MAX_TARGET));
+
+        let at_max = VolumeReading {
+            reg_10: 1,
+            reg_11: 1,
+        };
+        assert_eq!(at_max.step(), MAX_TARGET);
+        assert_eq!(nudge_target(at_max, 1), Some(MAX_TARGET));
+
+        let unbalanced = VolumeReading {
+            reg_10: 0x5c,
+            reg_11: 0x5d,
+        };
+        assert_eq!(nudge_target(unbalanced, 1), None);
+
+        for out_of_range in [
+            VolumeReading {
+                reg_10: 0,
+                reg_11: 0,
+            },
+            VolumeReading {
+                reg_10: 255,
+                reg_11: 255,
+            },
+        ] {
+            assert_eq!(nudge_target(out_of_range, 1), None);
+        }
+    }
+
+    #[test]
+    fn nudge_rejects_inactive_or_zero_and_accepts_unadjustable_read() {
+        let mut state = State::new();
+        // Initial status is Reading.
+        assert!(!state.nudge(0, 1));
+
+        for status in [Status::Offline, Status::Reading, Status::Sync] {
+            state.invalidate(status);
+            let epoch = state.snapshot.epoch;
+            assert!(!state.nudge(epoch, 1));
+        }
+
+        ready(&mut state);
+        let epoch = state.snapshot.epoch;
+        assert!(!state.nudge(epoch + 1, 1));
+        assert!(!state.nudge(epoch, 0));
+
+        state.stop = true;
+        assert!(!state.nudge(epoch, 1));
+        state.stop = false;
+
+        // Accepted when Status::Read even if the cached snapshot is not adjustable.
+        state.confirm(VolumeReading {
+            reg_10: 0x5c,
+            reg_11: 0x5d,
+        });
+        let locked_epoch = state.snapshot.epoch;
+        assert!(!state.snapshot.adjustable());
+        assert!(state.nudge(locked_epoch, 1));
+        assert_eq!(state.pending_nudge, 1);
+    }
+
+    #[test]
+    fn nudge_coalesces_deltas_and_clamps_to_full_span() {
+        let now = Instant::now();
+        let mut state = State::new();
+        let mut epoch = 0;
+        ready(&mut state);
+
+        assert!(state.nudge(0, 1));
+        assert!(state.nudge(0, 1));
+        assert!(state.nudge(0, 1));
+        assert_eq!(
+            state.next(&mut epoch, true, now, now),
+            Next::Run(Work::Nudge(3))
+        );
+        assert_eq!(state.pending_nudge, 0);
+        assert_eq!(state.next(&mut epoch, true, now, now), Next::Wait(None));
+
+        assert!(state.nudge(0, 60));
+        assert!(state.nudge(0, 60));
+        assert_eq!(
+            state.next(&mut epoch, true, now, now),
+            Next::Run(Work::Nudge(98))
+        );
+
+        assert!(state.nudge(0, -60));
+        assert!(state.nudge(0, -60));
+        assert_eq!(
+            state.next(&mut epoch, true, now, now),
+            Next::Run(Work::Nudge(-98))
+        );
+    }
+
+    #[test]
+    fn nudge_adjusts_pending_absolute_write_and_clamps() {
+        let now = Instant::now();
+        let mut state = State::new();
+        let mut epoch = 0;
+        ready(&mut state);
+
+        assert!(state.submit(0, 40));
+        assert!(state.nudge(0, 2));
+        assert_eq!(state.pending_nudge, 0);
+        assert_eq!(state.snapshot.requested, Some(42));
+        assert_eq!(
+            state.next(&mut epoch, true, now, now),
+            Next::Run(Work::Write(42))
+        );
+        assert_eq!(state.next(&mut epoch, true, now, now), Next::Wait(None));
+
+        assert!(state.submit(0, 99));
+        assert!(state.nudge(0, 5));
+        assert_eq!(state.snapshot.requested, Some(99));
+        assert_eq!(
+            state.next(&mut epoch, true, now, now),
+            Next::Run(Work::Write(99))
+        );
+    }
+
+    #[test]
+    fn absolute_submit_clears_pending_nudge() {
+        let now = Instant::now();
+        let mut state = State::new();
+        let mut epoch = 0;
+        ready(&mut state);
+
+        assert!(state.nudge(0, 3));
+        assert_eq!(state.pending_nudge, 3);
+        assert!(state.submit(0, 50));
+        assert_eq!(state.pending_nudge, 0);
+        assert_eq!(
+            state.next(&mut epoch, true, now, now),
+            Next::Run(Work::Write(50))
+        );
+        assert_eq!(state.next(&mut epoch, true, now, now), Next::Wait(None));
+    }
+
+    #[test]
+    fn scheduler_orders_setting_write_nudge_then_read() {
+        let now = Instant::now();
+        let mut state = State::new();
+        let mut epoch = 0;
+        ready(&mut state);
+        state.visible = true;
+
+        let nos = DacSetting::Filter(DigitalFilter::Nos);
+        assert!(state.submit_setting(0, nos));
+        assert!(state.submit(0, 29));
+        // Queue a nudge directly alongside the absolute write to test scheduler priority.
+        state.pending_nudge = 2;
+
+        assert_eq!(
+            state.next(&mut epoch, true, now, now),
+            Next::Run(Work::WriteSetting(nos))
+        );
+        assert_eq!(
+            state.next(&mut epoch, true, now, now),
+            Next::Run(Work::Write(29))
+        );
+        assert_eq!(
+            state.next(&mut epoch, true, now, now),
+            Next::Run(Work::Nudge(2))
+        );
+        assert_eq!(
+            state.next(&mut epoch, true, now, now),
+            Next::Run(Work::Read)
+        );
+    }
+
+    #[test]
+    fn complete_nudge_publishes_confirmed_locked_failed_and_ignores_stale_epoch() {
+        let mut state = State::new();
+        ready(&mut state);
+
+        // Confirmed when adjustable.
+        let reading = VolumeReading {
+            reg_10: 0x5c,
+            reg_11: 0x5c,
+        };
+        assert!(state.complete(0, Work::Nudge(1), Ok(Completed::Volume(reading))));
+        assert_eq!(
+            state.view().nudge,
+            Some(NudgeFeedback {
+                seq: 1,
+                outcome: NudgeOutcome::Confirmed(28),
+            })
+        );
+
+        // Locked when channels are unbalanced.
+        let unbalanced = VolumeReading {
+            reg_10: 0x5c,
+            reg_11: 0x5d,
+        };
+        assert!(state.complete(0, Work::Nudge(1), Ok(Completed::Volume(unbalanced))));
+        assert_eq!(
+            state.view().nudge,
+            Some(NudgeFeedback {
+                seq: 2,
+                outcome: NudgeOutcome::Locked,
+            })
+        );
+
+        // Failed increments epoch, clears pending_nudge, and publishes Failed.
+        let failed_epoch = state.snapshot.epoch;
+        assert!(state.nudge(failed_epoch, 2));
+        assert!(state.complete(failed_epoch, Work::Nudge(1), Err(Error::Timeout)));
+        assert_eq!(state.snapshot.epoch, failed_epoch + 1);
+        assert_eq!(state.pending_nudge, 0);
+        assert_eq!(
+            state.view().nudge,
+            Some(NudgeFeedback {
+                seq: 3,
+                outcome: NudgeOutcome::Failed(Error::Timeout.to_string()),
+            })
+        );
+
+        // Stale epoch result does not change nudge or seq.
+        assert!(!state.complete(0, Work::Nudge(1), Ok(Completed::Volume(reading))));
+        assert!(!state.complete(0, Work::Nudge(1), Err(Error::Timeout)));
+        assert_eq!(state.nudge_seq, 3);
+        assert_eq!(
+            state.view().nudge,
+            Some(NudgeFeedback {
+                seq: 3,
+                outcome: NudgeOutcome::Failed(Error::Timeout.to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn missing_handle_and_invalidate_clear_pending_nudge_but_preserve_feedback() {
+        let now = Instant::now();
+        let due = now + RETRY;
+        let mut state = State::new();
+        let mut epoch = 0;
+        ready(&mut state);
+
+        assert!(state.complete(
+            0,
+            Work::Nudge(1),
+            Ok(Completed::Volume(VolumeReading {
+                reg_10: 0x5c,
+                reg_11: 0x5c,
+            })),
+        ));
+        let expected = Some(NudgeFeedback {
+            seq: 1,
+            outcome: NudgeOutcome::Confirmed(28),
+        });
+        assert_eq!(state.view().nudge, expected);
+
+        assert!(state.nudge(0, 4));
+        assert_eq!(
+            state.next(&mut epoch, false, now, due),
+            Next::Wait(Some(RETRY))
+        );
+        assert_eq!(state.pending_nudge, 0);
+        assert_eq!(state.view().nudge, expected);
+
+        assert!(state.nudge(0, -2));
+        state.invalidate(Status::Reading);
+        assert_eq!(state.pending_nudge, 0);
+        assert_eq!(state.view().nudge, expected);
     }
 }
