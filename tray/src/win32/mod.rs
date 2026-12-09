@@ -8,7 +8,6 @@ use std::{cell::RefCell, mem::size_of, rc::Rc};
 use windows::{
     Win32::{
         Foundation::*,
-        Graphics::Gdi::HDC,
         System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
         UI::{Controls::*, WindowsAndMessaging::*},
     },
@@ -81,8 +80,8 @@ pub fn run() -> windows::core::Result<()> {
             WS_POPUP | WS_CLIPCHILDREN,
             0,
             0,
-            popup::WIDTH,
-            popup::HEIGHT,
+            0,
+            0,
             None,
             None,
             Some(module),
@@ -238,8 +237,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             WM_HSCROLL if lp.0 == app.popup.slider().0 as isize => app.popup.drag_update(&app),
             WM_PAINT => app.popup.paint(),
             WM_ERASEBKGND => return LRESULT(1),
-            WM_CTLCOLORSTATIC => return app.popup.label_color(HDC(wp.0 as _), HWND(lp.0 as _)),
-            WM_DRAWITEM if unsafe { app.popup.draw_button(lp) } => return LRESULT(1),
+            WM_DRAWITEM if unsafe { app.popup.draw_item(lp) } => return LRESULT(1),
+            WM_UPDATEUISTATE => {
+                let result = unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+                app.popup.invalidate();
+                return result;
+            }
+            WM_SETTINGCHANGE
+            | WM_THEMECHANGED
+            | WM_SYSCOLORCHANGE
+            | WM_DWMCOLORIZATIONCOLORCHANGED => {
+                app.popup.theme_changed();
+                return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+            }
             WM_NOTIFY => {
                 if let Some(result) = unsafe { app.popup.custom_draw(lp) } {
                     return result;

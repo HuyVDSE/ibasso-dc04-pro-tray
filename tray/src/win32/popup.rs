@@ -1,12 +1,18 @@
+mod paint;
+mod theme;
+
 use super::{App, app, point, wide};
 use crate::worker::{GainSnapshot, Snapshot, Status};
 use ibasso_dc04_pro::dc04::{GainLevel, MAX_TARGET, MIN_TARGET};
+use paint::{Painter, TextRole};
 use std::cell::Cell;
+use theme::{Ink, Palette};
 use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
         UI::{
+            Accessibility::NotifyWinEvent,
             Controls::*,
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::*,
@@ -18,24 +24,97 @@ use windows::{
 };
 
 const TBM_GETPOS: u32 = WM_USER;
-const SS_RIGHT: WINDOW_STYLE = WINDOW_STYLE(0x0002);
-const SS_ENDELLIPSIS: WINDOW_STYLE = WINDOW_STYLE(0x4000);
-pub const WIDTH: i32 = 320;
-pub const HEIGHT: i32 = 200;
-
-const BACKGROUND: COLORREF = rgb(36, 38, 42);
-const BORDER: COLORREF = rgb(70, 73, 81);
-const BADGE: COLORREF = rgb(55, 62, 74);
-const TEXT: COLORREF = rgb(249, 250, 251);
-const SECONDARY: COLORREF = rgb(194, 205, 221);
-const BLUE: COLORREF = rgb(119, 184, 255);
-const MUTED_BLUE: COLORREF = rgb(103, 127, 155);
-const TRACK: COLORREF = rgb(59, 59, 59);
-const TRACK_BORDER: COLORREF = rgb(133, 133, 133);
-const BUTTON: COLORREF = rgb(48, 53, 61);
-const BUTTON_PRESSED: COLORREF = rgb(64, 80, 98);
-const DISABLED_TEXT: COLORREF = rgb(145, 153, 165);
 const GAIN_LEVELS: [GainLevel; 3] = [GainLevel::Low, GainLevel::Mid, GainLevel::High];
+const WINDOW_RADIUS: i32 = 8;
+const CARD_RADIUS: f32 = 6.0;
+const BUTTON_RADIUS: f32 = 4.0;
+
+struct Layout {
+    bounds: RECT,
+    title: RECT,
+    connection: RECT,
+    volume_card: RECT,
+    volume_label: RECT,
+    volume_value: RECT,
+    slider: RECT,
+    gain_card: RECT,
+    gain_label: RECT,
+    gain_buttons: [RECT; 3],
+    gain_status: RECT,
+}
+
+impl Layout {
+    fn new(dpi: u32) -> Self {
+        let rect = |left, top, right, bottom| RECT {
+            left: px(left, dpi),
+            top: px(top, dpi),
+            right: px(right, dpi),
+            bottom: px(bottom, dpi),
+        };
+        let (width, padding) = (320, 16);
+        let (card_x, card_y, card_gap) = (14, 10, 3);
+        let (row, button_gap) = (18, 6);
+        let right = width - padding;
+        let (inner_left, inner_right) = (padding + card_x, right - card_x);
+        let title_bottom = padding + 26;
+        let connection_bottom = title_bottom + row;
+        let volume_top = connection_bottom + 12;
+        let volume_label_top = volume_top + card_y;
+        let slider_top = volume_label_top + row + 4;
+        let slider_bottom = slider_top + 26;
+        let volume_bottom = slider_bottom + card_y;
+        let gain_top = volume_bottom + card_gap;
+        let gain_label_top = gain_top + card_y;
+        let buttons_top = gain_label_top + row + button_gap;
+        let buttons_bottom = buttons_top + 30;
+        let gain_status_top = buttons_bottom + button_gap;
+        let gain_bottom = gain_status_top + row + card_y;
+        let buttons_width = inner_right - inner_left - 2 * button_gap;
+        let value_left = inner_right - 76;
+        Self {
+            bounds: rect(0, 0, width, gain_bottom + padding),
+            title: rect(padding, padding, right, title_bottom),
+            connection: rect(padding, title_bottom, right, connection_bottom),
+            volume_card: rect(padding, volume_top, right, volume_bottom),
+            volume_label: rect(
+                inner_left,
+                volume_label_top,
+                value_left,
+                volume_label_top + row,
+            ),
+            volume_value: rect(
+                value_left,
+                volume_label_top,
+                inner_right,
+                volume_label_top + row,
+            ),
+            slider: rect(inner_left, slider_top, inner_right, slider_bottom),
+            gain_card: rect(padding, gain_top, right, gain_bottom),
+            gain_label: rect(
+                inner_left,
+                gain_label_top,
+                inner_right,
+                gain_label_top + row,
+            ),
+            gain_buttons: std::array::from_fn(|index| {
+                let index = index as i32;
+                let start = inner_left + index * button_gap;
+                rect(
+                    start + index * buttons_width / 3,
+                    buttons_top,
+                    start + (index + 1) * buttons_width / 3,
+                    buttons_bottom,
+                )
+            }),
+            gain_status: rect(
+                inner_left,
+                gain_status_top,
+                inner_right,
+                gain_status_top + row,
+            ),
+        }
+    }
+}
 
 pub struct Popup {
     hwnd: HWND,
@@ -47,15 +126,16 @@ pub struct Popup {
     gain_label: HWND,
     gain_status: HWND,
     gain_buttons: [HWND; 3],
-    background: HBRUSH,
-    fonts: Cell<[HFONT; 3]>,
+    painter: Painter,
+    palette: Cell<Palette>,
+    dpi: Cell<u32>,
     enabled_epoch: Cell<Option<u64>>,
     gain_epoch: Cell<Option<u64>>,
-    gain_displayed: Cell<(&'static str, Option<GainLevel>)>,
+    gain_displayed: Cell<(&'static str, Option<GainLevel>, Ink)>,
     drag: Cell<Option<u64>>,
     key: Cell<Option<(usize, u64)>>,
     wheel_remainder: Cell<i32>,
-    displayed: Cell<(&'static str, Option<u8>)>,
+    displayed: Cell<(&'static str, Option<u8>, Ink)>,
 }
 
 impl Popup {
@@ -84,36 +164,49 @@ impl Popup {
                 WS_TABSTOP | WS_DISABLED | WINDOW_STYLE(BS_OWNERDRAW as u32),
             )
         };
+        let label = |caption| child(w!("STATIC"), caption, WINDOW_STYLE(0));
+        let dpi = window_dpi(hwnd);
         let this = Self {
             hwnd,
-            title: child(w!("STATIC"), w!("iBasso DC04 Pro"), WINDOW_STYLE(0))?,
-            status: child(w!("STATIC"), w!(""), SS_ENDELLIPSIS)?,
-            value: child(w!("STATIC"), w!("— / 100"), SS_RIGHT)?,
+            title: label(w!("iBasso DC04 Pro"))?,
+            status: label(w!(""))?,
+            value: label(w!("— / 100"))?,
             // The static immediately before the trackbar supplies its accessible name.
-            volume: child(w!("STATIC"), w!("DAC Volume"), WINDOW_STYLE(0))?,
+            volume: label(w!("DAC Volume"))?,
             slider: child(
                 TRACKBAR_CLASSW,
                 w!("DAC Volume"),
                 WS_TABSTOP | WINDOW_STYLE(TBS_NOTICKS),
             )?,
-            gain_label: child(w!("STATIC"), w!("Gain Level"), WINDOW_STYLE(0))?,
-            gain_status: child(w!("STATIC"), w!(""), SS_RIGHT | SS_ENDELLIPSIS)?,
+            gain_label: label(w!("Gain Level"))?,
+            gain_status: label(w!("Last sent: —"))?,
             gain_buttons: [
                 gain_button(GAIN_LEVELS[0])?,
                 gain_button(GAIN_LEVELS[1])?,
                 gain_button(GAIN_LEVELS[2])?,
             ],
-            background: unsafe { CreateSolidBrush(BACKGROUND) },
-            fonts: Cell::new([HFONT::default(); 3]),
+            painter: Painter::new()?,
+            palette: Cell::new(Palette::system()),
+            dpi: Cell::new(dpi),
             enabled_epoch: Cell::new(None),
             gain_epoch: Cell::new(None),
-            gain_displayed: Cell::new(("", None)),
+            gain_displayed: Cell::new(("Last sent: —", None, Ink::Secondary)),
             drag: Cell::new(None),
             key: Cell::new(None),
             wheel_remainder: Cell::new(0),
-            displayed: Cell::new(("", None)),
+            displayed: Cell::new(("", None, Ink::Secondary)),
         };
         unsafe {
+            for label in [
+                this.title,
+                this.status,
+                this.volume,
+                this.value,
+                this.gain_label,
+                this.gain_status,
+            ] {
+                SetWindowSubclass(label, Some(label_proc), 1, 0).ok()?;
+            }
             SetWindowSubclass(this.slider, Some(slider_proc), 1, 0).ok()?;
             SendMessageW(
                 this.slider,
@@ -129,7 +222,7 @@ impl Popup {
             );
             let _ = EnableWindow(this.slider, false);
         }
-        this.layout(unsafe { GetDpiForWindow(hwnd) }.max(96));
+        this.layout(dpi);
         Ok(this)
     }
 
@@ -142,6 +235,7 @@ impl Popup {
     }
 
     pub fn show(&self, anchor: RECT) {
+        self.theme_changed();
         let monitor = unsafe { MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST) };
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
@@ -161,9 +255,12 @@ impl Popup {
                 0,
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
-            let dpi = GetDpiForWindow(self.hwnd).max(96);
-            let width = px(WIDTH, dpi);
-            let height = px(HEIGHT, dpi);
+            let dpi = window_dpi(self.hwnd);
+            if dpi != self.dpi.get() {
+                self.layout(dpi);
+            }
+            let bounds = Layout::new(dpi).bounds;
+            let (width, height) = (bounds.right, bounds.bottom);
             let gap = px(6, dpi);
             let work = info.rcWork;
             let center_x = (anchor.left + anchor.right) / 2;
@@ -187,6 +284,12 @@ impl Popup {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             let _ = SetForegroundWindow(self.hwnd);
+            SendMessageW(
+                self.hwnd,
+                WM_CHANGEUISTATE,
+                Some(WPARAM(UIS_INITIALIZE as usize)),
+                None,
+            );
             if let Ok(first) = GetNextDlgTabItem(self.hwnd, None, false) {
                 let _ = SetFocus(Some(first));
             }
@@ -203,6 +306,12 @@ impl Popup {
         match VIRTUAL_KEY(message.wParam.0 as u16) {
             VK_ESCAPE => app.hide(),
             VK_TAB => unsafe {
+                SendMessageW(
+                    self.hwnd,
+                    WM_CHANGEUISTATE,
+                    Some(WPARAM((UIS_CLEAR | (UISF_HIDEFOCUS << 16)) as usize)),
+                    None,
+                );
                 let current = (message.hwnd != self.hwnd).then_some(message.hwnd);
                 let reverse = GetKeyState(VK_SHIFT.0.into()) < 0;
                 if let Ok(next) = GetNextDlgTabItem(self.hwnd, current, reverse) {
@@ -235,161 +344,189 @@ impl Popup {
     }
 
     pub fn dpi_changed(&self, dpi: u32, lp: LPARAM) {
-        // Windows passes the suggested outer window rectangle for this DPI.
-        let rect = unsafe { &*(lp.0 as *const RECT) };
+        // Use the suggested position with dimensions rounded from the current layout.
+        let suggested = unsafe { &*(lp.0 as *const RECT) };
+        let bounds = Layout::new(dpi).bounds;
+        self.layout(dpi);
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
                 None,
-                rect.left,
-                rect.top,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
+                suggested.left,
+                suggested.top,
+                bounds.right,
+                bounds.bottom,
                 SWP_NOACTIVATE | SWP_NOZORDER,
             );
         }
-        self.layout(dpi);
     }
 
     fn layout(&self, dpi: u32) {
-        unsafe {
-            let fonts = [
-                label_font(14, FW_BOLD, dpi),
-                label_font(12, FW_NORMAL, dpi),
-                label_font(14, FW_NORMAL, dpi),
-            ];
-            let old_fonts = self.fonts.replace(fonts);
-            for (child, x, y, width, height, font) in [
-                (self.title, 61, 17, 242, 19, Some(fonts[0])),
-                (self.status, 61, 36, 242, 17, Some(fonts[1])),
-                (self.volume, 17, 66, 205, 21, Some(fonts[2])),
-                (self.value, 225, 66, 78, 21, Some(fonts[0])),
-                (self.slider, 10, 90, 300, 24, None),
-                (self.gain_label, 17, 130, 87, 19, Some(fonts[2])),
-                (self.gain_status, 104, 132, 199, 17, Some(fonts[1])),
-                (self.gain_buttons[0], 17, 155, 92, 28, None),
-                (self.gain_buttons[1], 114, 155, 92, 28, None),
-                (self.gain_buttons[2], 211, 155, 92, 28, None),
-            ] {
-                if let Some(font) = font {
-                    SendMessageW(child, WM_SETFONT, Some(WPARAM(font.0 as usize)), None);
-                }
+        self.dpi.set(dpi);
+        let layout = Layout::new(dpi);
+        for (child, rect) in [
+            (self.title, layout.title),
+            (self.status, layout.connection),
+            (self.volume, layout.volume_label),
+            (self.value, layout.volume_value),
+            (self.slider, layout.slider),
+            (self.gain_label, layout.gain_label),
+            (self.gain_status, layout.gain_status),
+        ]
+        .into_iter()
+        .chain(self.gain_buttons.into_iter().zip(layout.gain_buttons))
+        {
+            unsafe {
                 let _ = MoveWindow(
                     child,
-                    px(x, dpi),
-                    px(y, dpi),
-                    px(width, dpi),
-                    px(height, dpi),
-                    true,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    false,
                 );
             }
-            for font in old_fonts {
-                let _ = DeleteObject(HGDIOBJ(font.0));
-            }
-            let corner = px(24, dpi);
-            let region = CreateRoundRectRgn(0, 0, px(WIDTH, dpi), px(HEIGHT, dpi), corner, corner);
-            if !region.is_invalid() && SetWindowRgn(self.hwnd, Some(region), true) == 0 {
+        }
+        unsafe {
+            // This region clips the top-level window; Direct2D paints the visible border.
+            let diameter = px(2 * WINDOW_RADIUS, dpi);
+            let region = CreateRoundRectRgn(
+                0,
+                0,
+                layout.bounds.right + 1,
+                layout.bounds.bottom + 1,
+                diameter,
+                diameter,
+            );
+            if !region.is_invalid() && SetWindowRgn(self.hwnd, Some(region), false) == 0 {
                 let _ = DeleteObject(HGDIOBJ(region.0));
             }
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+        self.invalidate();
+    }
+
+    pub fn invalidate(&self) {
+        unsafe {
+            let _ = RedrawWindow(
+                Some(self.hwnd),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ALLCHILDREN,
+            );
         }
     }
 
-    pub fn label_color(&self, dc: HDC, label: HWND) -> LRESULT {
-        unsafe {
-            SetTextColor(
-                dc,
-                if label == self.status || label == self.gain_status {
-                    SECONDARY
-                } else {
-                    TEXT
-                },
-            );
-            SetBkColor(dc, BACKGROUND);
+    pub fn theme_changed(&self) {
+        let palette = Palette::system();
+        if self.palette.replace(palette) != palette {
+            self.invalidate();
         }
-        LRESULT(self.background.0 as isize)
+    }
+
+    fn focus_visible(&self, control: HWND) -> bool {
+        unsafe {
+            GetFocus() == control
+                && (SendMessageW(self.hwnd, WM_QUERYUISTATE, None, None).0 as u32 & UISF_HIDEFOCUS)
+                    == 0
+        }
     }
 
     pub fn paint(&self) {
         unsafe {
             let mut paint = PAINTSTRUCT::default();
             let dc = BeginPaint(self.hwnd, &mut paint);
-            let dpi = GetDpiForWindow(self.hwnd).max(96);
-            let p = |dip| px(dip, dpi);
-            let width = p(WIDTH);
-            let height = p(HEIGHT);
-            let line = p(1);
-            let canvas = Shapes::new(dc);
-            canvas.round(0, 0, width, height, p(24), BORDER);
-            canvas.round(line, line, width - line, height - line, p(22), BACKGROUND);
-            canvas.round(p(17), p(17), p(51), p(51), p(16), BADGE);
-
-            // Draw the headband with an inset cutout, then the two earcups.
-            canvas.round(p(28), p(27), p(40), p(40), p(12), BLUE);
-            canvas.round(p(29), p(28), p(39), p(39), p(10), BADGE);
-            canvas.round(p(27), p(34), p(41), p(42), 0, BADGE);
-            canvas.round(p(27), p(34), p(32), p(41), p(4), BLUE);
-            canvas.round(p(36), p(34), p(41), p(41), p(4), BLUE);
-            canvas.round(p(28), p(35), p(31), p(40), p(2), BADGE);
-            canvas.round(p(37), p(35), p(40), p(40), p(2), BADGE);
-            canvas.round(p(17), p(118), p(303), p(118) + line, 0, BORDER);
-            drop(canvas);
+            let dpi = self.dpi.get();
+            let layout = Layout::new(dpi);
+            let palette = self.palette.get();
+            let _ = self.painter.draw(dc, layout.bounds, dpi, |canvas| {
+                canvas.clear(palette.background);
+                canvas.panel(
+                    layout.bounds,
+                    WINDOW_RADIUS as f32,
+                    palette.background,
+                    palette.border,
+                );
+                for card in [layout.volume_card, layout.gain_card] {
+                    canvas.panel(card, CARD_RADIUS, palette.card, palette.border);
+                }
+            });
             let _ = EndPaint(self.hwnd, &paint);
         }
     }
 
-    pub unsafe fn draw_button(&self, lp: LPARAM) -> bool {
+    pub unsafe fn draw_item(&self, lp: LPARAM) -> bool {
+        // WM_DRAWITEM owns this structure and its device context during the call.
         let Some(draw) = (unsafe { (lp.0 as *const DRAWITEMSTRUCT).as_ref() }) else {
             return false;
         };
-        let Some(index) = self
-            .gain_buttons
-            .iter()
-            .position(|&hwnd| hwnd == draw.hwndItem)
-        else {
+        let hwnd = draw.hwndItem;
+        if !self.gain_buttons.contains(&hwnd) {
             return false;
-        };
-        let mut rect = draw.rcItem;
-        let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96);
-        let line = px(1, dpi);
-        let state = draw.itemState.0;
-        let focused = state & ODS_FOCUS.0 != 0;
-        let pressed = state & ODS_SELECTED.0 != 0;
-        let disabled = state & ODS_DISABLED.0 != 0;
-        let canvas = Shapes::new(draw.hDC);
-        canvas.round(rect.left, rect.top, rect.right, rect.bottom, 0, BACKGROUND);
-        canvas.round(
-            rect.left,
-            rect.top,
-            rect.right,
-            rect.bottom,
-            px(8, dpi),
-            if focused { BLUE } else { BORDER },
-        );
-        canvas.round(
-            rect.left + line,
-            rect.top + line,
-            rect.right - line,
-            rect.bottom - line,
-            px(6, dpi),
-            if pressed { BUTTON_PRESSED } else { BUTTON },
-        );
-        let mut label = wide(level_name(GAIN_LEVELS[index]));
-        unsafe {
-            let font = SelectObject(draw.hDC, HGDIOBJ(self.fonts.get()[2].0));
-            let color = SetTextColor(draw.hDC, if disabled { DISABLED_TEXT } else { TEXT });
-            let mode = SetBkMode(draw.hDC, TRANSPARENT);
-            DrawTextW(
-                draw.hDC,
-                &mut label,
-                &mut rect,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
-            SetBkMode(draw.hDC, BACKGROUND_MODE(mode as u32));
-            SetTextColor(draw.hDC, color);
-            SelectObject(draw.hDC, font);
         }
-        true
+        let rect = draw.rcItem;
+        let client = RECT {
+            right: rect.right - rect.left,
+            bottom: rect.bottom - rect.top,
+            ..Default::default()
+        };
+        let palette = self.palette.get();
+        let dpi = self.dpi.get();
+        let mut label = [0u16; 96];
+        let len = unsafe { GetWindowTextW(hwnd, &mut label) } as usize;
+
+        let state = draw.itemState.0;
+        let disabled = state & ODS_DISABLED.0 != 0;
+        let pressed = !disabled && state & ODS_SELECTED.0 != 0;
+        let (fill, text) = if pressed {
+            (palette.accent, palette.on_accent)
+        } else if disabled {
+            (palette.field, palette.disabled)
+        } else {
+            (palette.field, palette.text)
+        };
+        let focus = !disabled && self.focus_visible(hwnd);
+        self.painter
+            .draw(draw.hDC, rect, dpi, |canvas| {
+                canvas.clear(palette.card);
+                canvas.panel(client, BUTTON_RADIUS, fill, palette.border);
+                canvas.text(&label[..len], TextRole::Button, client, text);
+                if focus {
+                    canvas.focus(
+                        client,
+                        BUTTON_RADIUS,
+                        if pressed { text } else { palette.text },
+                    );
+                }
+            })
+            .is_ok()
+    }
+
+    fn draw_label(&self, hwnd: HWND, dc: HDC) {
+        let palette = self.palette.get();
+        let (role, background, ink) = match hwnd {
+            h if h == self.title => (TextRole::Title, palette.background, Ink::Text),
+            h if h == self.status => (TextRole::Status, palette.background, self.displayed.get().2),
+            h if h == self.value => (TextRole::Value, palette.card, Ink::Text),
+            h if h == self.volume || h == self.gain_label => {
+                (TextRole::Body, palette.card, Ink::Text)
+            }
+            h if h == self.gain_status => {
+                (TextRole::Status, palette.card, self.gain_displayed.get().2)
+            }
+            _ => return,
+        };
+        let mut client = RECT::default();
+        let mut label = [0u16; 96];
+        let len = unsafe {
+            if GetClientRect(hwnd, &mut client).is_err() {
+                return;
+            }
+            GetWindowTextW(hwnd, &mut label)
+        } as usize;
+        let _ = self.painter.draw(dc, client, self.dpi.get(), |canvas| {
+            canvas.clear(background);
+            canvas.text(&label[..len], role, client, palette.ink(ink));
+        });
     }
 
     pub fn render_gain(&self, snapshot: GainSnapshot) {
@@ -402,19 +539,21 @@ impl Popup {
             }
         }
         let status = match (snapshot.requested, snapshot.last_sent, snapshot.status) {
-            (Some(level), _, _) => ("Sending ", Some(level)),
-            (_, Some(level), Status::Read(_)) => ("Last sent: ", Some(level)),
+            (Some(level), _, _) => ("Sending ", Some(level), Ink::Secondary),
+            (_, Some(level), Status::Read(_)) => ("Last sent: ", Some(level), Ink::Secondary),
             (_, _, Status::Offline) if snapshot.error.is_some() => {
-                ("Gain write failed · DAC disconnected", None)
+                ("Gain write failed · DAC disconnected", None, Ink::Warning)
             }
             (_, _, Status::Read(_)) if snapshot.error.is_some() => {
-                ("Gain write failed · Ready to retry", None)
+                ("Gain write failed · Ready to retry", None, Ink::Warning)
             }
-            (_, _, _) if snapshot.error.is_some() => ("Gain write failed · Waiting for DAC", None),
-            _ => ("Last sent: —", None),
+            (_, _, _) if snapshot.error.is_some() => {
+                ("Gain write failed · Waiting for DAC", None, Ink::Warning)
+            }
+            _ => ("Last sent: —", None, Ink::Secondary),
         };
         if self.gain_displayed.replace(status) != status {
-            let (prefix, level) = status;
+            let (prefix, level, _) = status;
             let label = match level {
                 Some(level) => {
                     let suffix = if snapshot.requested.is_some() {
@@ -422,13 +561,11 @@ impl Popup {
                     } else {
                         ""
                     };
-                    wide(&format!("{prefix}{}{suffix}", level_name(level)))
+                    format!("{prefix}{}{suffix}", level_name(level))
                 }
-                None => wide(prefix),
+                None => prefix.into(),
             };
-            unsafe {
-                let _ = SetWindowTextW(self.gain_status, PCWSTR(label.as_ptr()));
-            }
+            set_label(self.gain_status, &label);
         }
     }
 
@@ -474,41 +611,24 @@ impl Popup {
         unsafe {
             let _ = GetClientRect(self.slider, &mut client);
         }
-        let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96);
-        let p = |dip| px(dip, dpi);
-        let x = (thumb.left + thumb.right) / 2;
-        let y = p(11);
-        // The thumb stays centered on the native hit target at every volume.
-        let left = channel.left;
-        let right = channel.right;
-        let line = p(1);
-        let canvas = Shapes::new(draw.hdc);
-        canvas.round(0, 0, client.right, client.bottom, 0, BACKGROUND);
-        canvas.round(left, y - p(4), right, y + p(4), p(8), TRACK_BORDER);
-        canvas.round(
-            left + line,
-            y - p(4) + line,
-            right - line,
-            y + p(4) - line,
-            p(6),
-            TRACK,
-        );
-        if self.displayed.get().1.is_some() {
-            let color = if self.enabled_epoch.get().is_some() {
-                BLUE
+        let palette = self.palette.get();
+        let active = self.displayed.get().1.map(|_| {
+            if self.enabled_epoch.get().is_some() {
+                palette.accent
             } else {
-                MUTED_BLUE
-            };
-            canvas.round(
-                left + line,
-                y - p(4) + line,
-                x,
-                y + p(4) - line,
-                p(6),
-                color,
-            );
-            canvas.round(x - p(7), y - p(7), x + p(8), y + p(8), p(15), color);
-        }
+                palette.disabled
+            }
+        });
+        let focus = self.focus_visible(self.slider);
+        self.painter
+            .draw(draw.hdc, client, self.dpi.get(), |canvas| {
+                canvas.clear(palette.card);
+                canvas.slider(channel, thumb, active, palette);
+                if focus {
+                    canvas.focus(client, BUTTON_RADIUS, palette.text);
+                }
+            })
+            .ok()?;
         Some(LRESULT(CDRF_SKIPDEFAULT as isize))
     }
 
@@ -524,23 +644,23 @@ impl Popup {
                 }
             }
         }
-        let (status, confirmed) = match snapshot.status {
-            Status::Reading => ("Reading volume…", None),
-            Status::Offline => ("DAC disconnected", None),
-            Status::Multiple => ("Connect only one DC04 Pro", None),
-            Status::Unavailable => ("Unable to read DAC · Retrying", None),
-            Status::Sync => ("Sync needed · Reading DAC again…", None),
+        let (status, confirmed, ink) = match snapshot.status {
+            Status::Reading => ("Reading volume…", None, Ink::Secondary),
+            Status::Offline => ("DAC disconnected", None, Ink::Secondary),
+            Status::Multiple => ("Connect only one DC04 Pro", None, Ink::Warning),
+            Status::Unavailable => ("Unable to read DAC · Retrying", None, Ink::Warning),
+            Status::Sync => ("Sync needed · Reading DAC again…", None, Ink::Warning),
             Status::Read(reading) => {
-                let status = if !reading.centered() {
-                    "Center balance unconfirmed"
+                let (status, ink) = if !reading.centered() {
+                    ("Center balance unconfirmed", Ink::Warning)
                 } else if !reading.adjustable() {
-                    "Volume limit unverified"
+                    ("Volume limit unverified", Ink::Warning)
                 } else if snapshot.requested.is_some() {
-                    "Adjusting volume…"
+                    ("Adjusting volume…", Ink::Secondary)
                 } else {
-                    "Connected via USB"
+                    ("Connected via USB", Ink::Success)
                 };
-                (status, Some(reading.step()))
+                (status, Some(reading.step()), ink)
             }
         };
         let step = if self.drag.get().is_some() {
@@ -551,16 +671,16 @@ impl Popup {
         if let Some(step) = step {
             self.set_position(step.clamp(MIN_TARGET, MAX_TARGET));
         }
-        let (old_status, old_step) = self.displayed.replace((status, step));
-        unsafe {
-            if old_status != status {
-                let status = wide(status);
-                let _ = SetWindowTextW(self.status, PCWSTR(status.as_ptr()));
-            }
-            if old_step != step {
-                let value =
-                    wide(&step.map_or_else(|| "— / 100".into(), |step| format!("{step} / 100")));
-                let _ = SetWindowTextW(self.value, PCWSTR(value.as_ptr()));
+        let (old_status, old_step, _) = self.displayed.replace((status, step, ink));
+        if old_status != status {
+            set_label(self.status, status);
+        }
+        if old_step != step {
+            set_label(
+                self.value,
+                &step.map_or_else(|| "— / 100".into(), |step| format!("{step} / 100")),
+            );
+            unsafe {
                 let _ = InvalidateRect(Some(self.slider), None, false);
             }
         }
@@ -621,19 +741,21 @@ impl Popup {
     }
 }
 
-impl Drop for Popup {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DeleteObject(HGDIOBJ(self.background.0));
-            for font in self.fonts.get() {
-                let _ = DeleteObject(HGDIOBJ(font.0));
-            }
-        }
+fn set_label(hwnd: HWND, label: &str) {
+    let label = wide(label);
+    unsafe {
+        SendMessageW(
+            hwnd,
+            WM_SETTEXT,
+            None,
+            Some(LPARAM(label.as_ptr() as isize)),
+        );
     }
 }
 
-const fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
-    COLORREF(r | (g << 8) | (b << 16))
+fn window_dpi(hwnd: HWND) -> u32 {
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 { 96 } else { dpi }
 }
 
 fn level_name(level: GainLevel) -> &'static str {
@@ -644,72 +766,46 @@ fn level_name(level: GainLevel) -> &'static str {
     }
 }
 
-fn label_font(size: i32, weight: FONT_WEIGHT, dpi: u32) -> HFONT {
-    unsafe {
-        CreateFontW(
-            -px(size, dpi),
-            0,
-            0,
-            0,
-            weight.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            0,
-            w!("Segoe UI"),
-        )
-    }
-}
-
-struct Shapes {
-    dc: HDC,
-    brush: HGDIOBJ,
-    pen: HGDIOBJ,
-    color: COLORREF,
-}
-
-impl Shapes {
-    fn new(dc: HDC) -> Self {
-        unsafe {
-            Self {
-                dc,
-                brush: SelectObject(dc, GetStockObject(DC_BRUSH)),
-                pen: SelectObject(dc, GetStockObject(NULL_PEN)),
-                color: GetDCBrushColor(dc),
-            }
-        }
-    }
-
-    fn round(&self, left: i32, top: i32, right: i32, bottom: i32, diameter: i32, color: COLORREF) {
-        if right > left && bottom > top {
-            unsafe {
-                SetDCBrushColor(self.dc, color);
-                if diameter == 0 {
-                    let _ = Rectangle(self.dc, left, top, right, bottom);
-                } else {
-                    let _ = RoundRect(self.dc, left, top, right, bottom, diameter, diameter);
-                }
-            }
-        }
-    }
-}
-
-impl Drop for Shapes {
-    fn drop(&mut self) {
-        unsafe {
-            SetDCBrushColor(self.dc, self.color);
-            SelectObject(self.dc, self.pen);
-            SelectObject(self.dc, self.brush);
-        }
-    }
-}
-
 fn px(dip: i32, dpi: u32) -> i32 {
     (dip * dpi as i32 + 48) / 96
+}
+
+unsafe extern "system" fn label_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    unsafe {
+        if let Some(app) = app() {
+            match msg {
+                WM_PAINT => {
+                    let mut paint = PAINTSTRUCT::default();
+                    let dc = BeginPaint(hwnd, &mut paint);
+                    app.popup.draw_label(hwnd, dc);
+                    let _ = EndPaint(hwnd, &paint);
+                    return LRESULT(0);
+                }
+                WM_PRINTCLIENT => {
+                    app.popup.draw_label(hwnd, HDC(wp.0 as _));
+                    return LRESULT(0);
+                }
+                WM_SETTEXT => {
+                    // Keep the native text and its accessibility name, then use our paint pass.
+                    let result = DefWindowProcW(hwnd, msg, wp, lp);
+                    if result.0 != 0 {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, hwnd, OBJID_CLIENT.0, 0);
+                    }
+                    return result;
+                }
+                _ => {}
+            }
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
 }
 
 unsafe extern "system" fn slider_proc(
@@ -732,6 +828,11 @@ unsafe extern "system" fn slider_proc(
                 }
                 return result;
             }
+            WM_SETFOCUS | WM_KILLFOCUS | WM_UPDATEUISTATE => unsafe {
+                let result = DefSubclassProc(hwnd, msg, wp, lp);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return result;
+            },
             WM_CAPTURECHANGED | WM_CANCELMODE => popup.drag.set(None),
             WM_MOUSEWHEEL => {
                 popup.wheel(&app, wp, lp);
