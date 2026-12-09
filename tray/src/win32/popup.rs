@@ -3,9 +3,11 @@ mod theme;
 
 use super::{App, app, point, wide};
 use crate::worker::{SettingsSnapshot, Snapshot, Status};
-use ibasso_dc04_pro::dc04::{DacSetting, GainLevel, MAX_TARGET, MIN_TARGET, SettingKind};
+use ibasso_dc04_pro::dc04::{
+    DacSetting, DigitalFilter, GainLevel, MAX_TARGET, MIN_TARGET, OutputMode, SettingKind,
+};
 use paint::{Painter, TextRole};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use theme::{Ink, Palette};
 use windows::{
     Win32::{
@@ -24,10 +26,59 @@ use windows::{
 };
 
 const TBM_GETPOS: u32 = WM_USER;
-const GAIN_LEVELS: [GainLevel; 3] = [GainLevel::Low, GainLevel::Mid, GainLevel::High];
 const WINDOW_RADIUS: i32 = 8;
 const CARD_RADIUS: f32 = 6.0;
 const BUTTON_RADIUS: f32 = 4.0;
+
+struct GroupSpec {
+    kind: SettingKind,
+    title: &'static str,
+    settings: &'static [DacSetting],
+}
+
+const GAIN_SETTINGS: [DacSetting; 3] = [
+    DacSetting::Gain(GainLevel::Low),
+    DacSetting::Gain(GainLevel::Mid),
+    DacSetting::Gain(GainLevel::High),
+];
+
+const OUTPUT_SETTINGS: [DacSetting; 2] = [
+    DacSetting::OutputMode(OutputMode::Normal),
+    DacSetting::OutputMode(OutputMode::Boost),
+];
+
+const FILTER_SETTINGS: [DacSetting; 5] = [
+    DacSetting::Filter(DigitalFilter::Fast),
+    DacSetting::Filter(DigitalFilter::Slow),
+    DacSetting::Filter(DigitalFilter::LowLatencyFast),
+    DacSetting::Filter(DigitalFilter::LowLatencySlow),
+    DacSetting::Filter(DigitalFilter::Nos),
+];
+
+const SETTING_GROUPS: [GroupSpec; 3] = [
+    GroupSpec {
+        kind: SettingKind::Gain,
+        title: "Gain Level",
+        settings: &GAIN_SETTINGS,
+    },
+    GroupSpec {
+        kind: SettingKind::OutputMode,
+        title: "Output Mode",
+        settings: &OUTPUT_SETTINGS,
+    },
+    GroupSpec {
+        kind: SettingKind::Filter,
+        title: "Digital Filter",
+        settings: &FILTER_SETTINGS,
+    },
+];
+
+struct GroupLayout {
+    card: RECT,
+    label: RECT,
+    buttons: Vec<RECT>,
+    status: RECT,
+}
 
 struct Layout {
     bounds: RECT,
@@ -37,10 +88,7 @@ struct Layout {
     volume_label: RECT,
     volume_value: RECT,
     slider: RECT,
-    gain_card: RECT,
-    gain_label: RECT,
-    gain_buttons: [RECT; 3],
-    gain_status: RECT,
+    groups: [GroupLayout; 3],
 }
 
 impl Layout {
@@ -51,7 +99,7 @@ impl Layout {
             right: px(right, dpi),
             bottom: px(bottom, dpi),
         };
-        let (width, padding) = (320, 16);
+        let (width, padding) = (360, 16);
         let (card_x, card_y, card_gap) = (14, 10, 3);
         let (row, button_gap) = (18, 6);
         let right = width - padding;
@@ -63,16 +111,39 @@ impl Layout {
         let slider_top = volume_label_top + row + 4;
         let slider_bottom = slider_top + 26;
         let volume_bottom = slider_bottom + card_y;
-        let gain_top = volume_bottom + card_gap;
-        let gain_label_top = gain_top + card_y;
-        let buttons_top = gain_label_top + row + button_gap;
-        let buttons_bottom = buttons_top + 30;
-        let gain_status_top = buttons_bottom + button_gap;
-        let gain_bottom = gain_status_top + row + card_y;
-        let buttons_width = inner_right - inner_left - 2 * button_gap;
         let value_left = inner_right - 76;
+
+        let mut cursor = volume_bottom;
+        let groups = std::array::from_fn(|group_index| {
+            let count = SETTING_GROUPS[group_index].settings.len() as i32;
+            let card_top = cursor + card_gap;
+            let label_top = card_top + card_y;
+            let buttons_top = label_top + row + button_gap;
+            let buttons_bottom = buttons_top + 30;
+            let status_top = buttons_bottom + button_gap;
+            let card_bottom = status_top + row + card_y;
+            let buttons_width = inner_right - inner_left - (count - 1) * button_gap;
+            cursor = card_bottom;
+            GroupLayout {
+                card: rect(padding, card_top, right, card_bottom),
+                label: rect(inner_left, label_top, inner_right, label_top + row),
+                buttons: (0..count)
+                    .map(|index| {
+                        let start = inner_left + index * button_gap;
+                        rect(
+                            start + index * buttons_width / count,
+                            buttons_top,
+                            start + (index + 1) * buttons_width / count,
+                            buttons_bottom,
+                        )
+                    })
+                    .collect(),
+                status: rect(inner_left, status_top, inner_right, status_top + row),
+            }
+        });
+
         Self {
-            bounds: rect(0, 0, width, gain_bottom + padding),
+            bounds: rect(0, 0, width, cursor + padding),
             title: rect(padding, padding, right, title_bottom),
             connection: rect(padding, title_bottom, right, connection_bottom),
             volume_card: rect(padding, volume_top, right, volume_bottom),
@@ -89,31 +160,18 @@ impl Layout {
                 volume_label_top + row,
             ),
             slider: rect(inner_left, slider_top, inner_right, slider_bottom),
-            gain_card: rect(padding, gain_top, right, gain_bottom),
-            gain_label: rect(
-                inner_left,
-                gain_label_top,
-                inner_right,
-                gain_label_top + row,
-            ),
-            gain_buttons: std::array::from_fn(|index| {
-                let index = index as i32;
-                let start = inner_left + index * button_gap;
-                rect(
-                    start + index * buttons_width / 3,
-                    buttons_top,
-                    start + (index + 1) * buttons_width / 3,
-                    buttons_bottom,
-                )
-            }),
-            gain_status: rect(
-                inner_left,
-                gain_status_top,
-                inner_right,
-                gain_status_top + row,
-            ),
+            groups,
         }
     }
+}
+
+struct SettingGroup {
+    kind: SettingKind,
+    label: HWND,
+    status: HWND,
+    buttons: Vec<HWND>,
+    settings: &'static [DacSetting],
+    displayed: RefCell<(String, Ink)>,
 }
 
 pub struct Popup {
@@ -123,15 +181,12 @@ pub struct Popup {
     volume: HWND,
     value: HWND,
     slider: HWND,
-    gain_label: HWND,
-    gain_status: HWND,
-    gain_buttons: [HWND; 3],
+    groups: [SettingGroup; 3],
     painter: Painter,
     palette: Cell<Palette>,
     dpi: Cell<u32>,
     enabled_epoch: Cell<Option<u64>>,
-    gain_epoch: Cell<Option<u64>>,
-    gain_displayed: Cell<(&'static str, Option<GainLevel>, Ink)>,
+    settings_epoch: Cell<Option<u64>>,
     drag: Cell<Option<u64>>,
     key: Cell<Option<(usize, u64)>>,
     wheel_remainder: Cell<i32>,
@@ -156,8 +211,8 @@ impl Popup {
                 None,
             )
         };
-        let gain_button = |level| {
-            let label = wide(level_name(level));
+        let setting_button = |setting| {
+            let label = wide(setting_label(setting));
             child(
                 w!("BUTTON"),
                 PCWSTR(label.as_ptr()),
@@ -166,45 +221,64 @@ impl Popup {
         };
         let label = |caption| child(w!("STATIC"), caption, WINDOW_STYLE(0));
         let dpi = window_dpi(hwnd);
+        let title = label(w!("iBasso DC04 Pro"))?;
+        let status = label(w!(""))?;
+        let value = label(w!("— / 100"))?;
+        // The static immediately before the trackbar supplies its accessible name.
+        let volume = label(w!("DAC Volume"))?;
+        let slider = child(
+            TRACKBAR_CLASSW,
+            w!("DAC Volume"),
+            WS_TABSTOP | WINDOW_STYLE(TBS_NOTICKS),
+        )?;
+        let mut groups = Vec::with_capacity(SETTING_GROUPS.len());
+        for spec in &SETTING_GROUPS {
+            let group_title = wide(spec.title);
+            let group_label = label(PCWSTR(group_title.as_ptr()))?;
+            let group_status = label(w!("Last sent: —"))?;
+            let mut buttons = Vec::with_capacity(spec.settings.len());
+            for &setting in spec.settings {
+                buttons.push(setting_button(setting)?);
+            }
+            groups.push(SettingGroup {
+                kind: spec.kind,
+                label: group_label,
+                status: group_status,
+                buttons,
+                settings: spec.settings,
+                displayed: RefCell::new(("Last sent: —".into(), Ink::Secondary)),
+            });
+        }
+        let groups: [SettingGroup; 3] = groups
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("SETTING_GROUPS has 3 entries"));
         let this = Self {
             hwnd,
-            title: label(w!("iBasso DC04 Pro"))?,
-            status: label(w!(""))?,
-            value: label(w!("— / 100"))?,
-            // The static immediately before the trackbar supplies its accessible name.
-            volume: label(w!("DAC Volume"))?,
-            slider: child(
-                TRACKBAR_CLASSW,
-                w!("DAC Volume"),
-                WS_TABSTOP | WINDOW_STYLE(TBS_NOTICKS),
-            )?,
-            gain_label: label(w!("Gain Level"))?,
-            gain_status: label(w!("Last sent: —"))?,
-            gain_buttons: [
-                gain_button(GAIN_LEVELS[0])?,
-                gain_button(GAIN_LEVELS[1])?,
-                gain_button(GAIN_LEVELS[2])?,
-            ],
+            title,
+            status,
+            volume,
+            value,
+            slider,
+            groups,
             painter: Painter::new()?,
             palette: Cell::new(Palette::system()),
             dpi: Cell::new(dpi),
             enabled_epoch: Cell::new(None),
-            gain_epoch: Cell::new(None),
-            gain_displayed: Cell::new(("Last sent: —", None, Ink::Secondary)),
+            settings_epoch: Cell::new(None),
             drag: Cell::new(None),
             key: Cell::new(None),
             wheel_remainder: Cell::new(0),
             displayed: Cell::new(("", None, Ink::Secondary)),
         };
         unsafe {
-            for label in [
-                this.title,
-                this.status,
-                this.volume,
-                this.value,
-                this.gain_label,
-                this.gain_status,
-            ] {
+            for label in [this.title, this.status, this.volume, this.value]
+                .into_iter()
+                .chain(
+                    this.groups
+                        .iter()
+                        .flat_map(|group| [group.label, group.status]),
+                )
+            {
                 SetWindowSubclass(label, Some(label_proc), 1, 0).ok()?;
             }
             SetWindowSubclass(this.slider, Some(slider_proc), 1, 0).ok()?;
@@ -370,12 +444,24 @@ impl Popup {
             (self.volume, layout.volume_label),
             (self.value, layout.volume_value),
             (self.slider, layout.slider),
-            (self.gain_label, layout.gain_label),
-            (self.gain_status, layout.gain_status),
         ]
         .into_iter()
-        .chain(self.gain_buttons.into_iter().zip(layout.gain_buttons))
-        {
+        .chain(
+            self.groups
+                .iter()
+                .zip(layout.groups.iter())
+                .flat_map(|(group, layout)| {
+                    [(group.label, layout.label), (group.status, layout.status)]
+                        .into_iter()
+                        .chain(
+                            group
+                                .buttons
+                                .iter()
+                                .copied()
+                                .zip(layout.buttons.iter().copied()),
+                        )
+                }),
+        ) {
             unsafe {
                 let _ = MoveWindow(
                     child,
@@ -446,7 +532,9 @@ impl Popup {
                     palette.background,
                     palette.border,
                 );
-                for card in [layout.volume_card, layout.gain_card] {
+                for card in std::iter::once(layout.volume_card)
+                    .chain(layout.groups.iter().map(|group| group.card))
+                {
                     canvas.panel(card, CARD_RADIUS, palette.card, palette.border);
                 }
             });
@@ -460,7 +548,11 @@ impl Popup {
             return false;
         };
         let hwnd = draw.hwndItem;
-        if !self.gain_buttons.contains(&hwnd) {
+        if !self
+            .groups
+            .iter()
+            .any(|group| group.buttons.contains(&hwnd))
+        {
             return false;
         }
         let rect = draw.rcItem;
@@ -503,17 +595,18 @@ impl Popup {
 
     fn draw_label(&self, hwnd: HWND, dc: HDC) {
         let palette = self.palette.get();
-        let (role, background, ink) = match hwnd {
-            h if h == self.title => (TextRole::Title, palette.background, Ink::Text),
-            h if h == self.status => (TextRole::Status, palette.background, self.displayed.get().2),
-            h if h == self.value => (TextRole::Value, palette.card, Ink::Text),
-            h if h == self.volume || h == self.gain_label => {
-                (TextRole::Body, palette.card, Ink::Text)
-            }
-            h if h == self.gain_status => {
-                (TextRole::Status, palette.card, self.gain_displayed.get().2)
-            }
-            _ => return,
+        let (role, background, ink) = if hwnd == self.title {
+            (TextRole::Title, palette.background, Ink::Text)
+        } else if hwnd == self.status {
+            (TextRole::Status, palette.background, self.displayed.get().2)
+        } else if hwnd == self.value {
+            (TextRole::Value, palette.card, Ink::Text)
+        } else if hwnd == self.volume || self.groups.iter().any(|group| group.label == hwnd) {
+            (TextRole::Body, palette.card, Ink::Text)
+        } else if let Some(group) = self.groups.iter().find(|group| group.status == hwnd) {
+            (TextRole::Status, palette.card, group.displayed.borrow().1)
+        } else {
+            return;
         };
         let mut client = RECT::default();
         let mut label = [0u16; 96];
@@ -529,57 +622,48 @@ impl Popup {
         });
     }
 
-    pub fn render_gain(&self, snapshot: SettingsSnapshot) {
+    pub fn render_settings(&self, snapshot: SettingsSnapshot) {
         let epoch = snapshot.can_set().then_some(snapshot.epoch);
-        if self.gain_epoch.replace(epoch).is_some() != epoch.is_some() {
-            for button in self.gain_buttons {
-                unsafe {
-                    let _ = EnableWindow(button, epoch.is_some());
+        if self.settings_epoch.replace(epoch).is_some() != epoch.is_some() {
+            for group in &self.groups {
+                for &button in &group.buttons {
+                    unsafe {
+                        let _ = EnableWindow(button, epoch.is_some());
+                    }
                 }
             }
         }
-        let requested = match snapshot.requested {
-            Some(DacSetting::Gain(level)) => Some(level),
-            _ => None,
-        };
-        let gain_error = matches!(snapshot.error, Some((SettingKind::Gain, _)));
-        let status = match (requested, snapshot.last_gain, snapshot.status) {
-            (Some(level), _, _) => ("Sending ", Some(level), Ink::Secondary),
-            (_, Some(level), Status::Read(_)) => ("Last sent: ", Some(level), Ink::Secondary),
-            (_, _, Status::Offline) if gain_error => {
-                ("Gain write failed · DAC disconnected", None, Ink::Warning)
-            }
-            (_, _, Status::Read(_)) if gain_error => {
-                ("Gain write failed · Ready to retry", None, Ink::Warning)
-            }
-            (_, _, _) if gain_error => ("Gain write failed · Waiting for DAC", None, Ink::Warning),
-            _ => ("Last sent: —", None, Ink::Secondary),
-        };
-        if self.gain_displayed.replace(status) != status {
-            let (prefix, level, _) = status;
-            let label = match level {
-                Some(level) => {
-                    let suffix = if requested.is_some() { "…" } else { "" };
-                    format!("{prefix}{}{suffix}", level_name(level))
+        for group in &self.groups {
+            let status = setting_status(&snapshot, group.kind);
+            let changed = {
+                let mut displayed = group.displayed.borrow_mut();
+                if *displayed != status {
+                    *displayed = status.clone();
+                    true
+                } else {
+                    false
                 }
-                None => prefix.into(),
             };
-            set_label(self.gain_status, &label);
+            if changed {
+                set_label(group.status, &status.0);
+            }
         }
     }
 
     pub fn command(&self, app: &App, wp: WPARAM, lp: LPARAM) {
         if (wp.0 >> 16) as u16 == BN_CLICKED as u16
             && self.visible()
-            && let Some(epoch) = self.gain_epoch.get()
-            && let Some(index) = self
-                .gain_buttons
-                .iter()
-                .position(|&button| button.0 as isize == lp.0)
+            && let Some(epoch) = self.settings_epoch.get()
+            && let Some(setting) = self.groups.iter().find_map(|group| {
+                group
+                    .buttons
+                    .iter()
+                    .position(|&button| button.0 as isize == lp.0)
+                    .map(|index| group.settings[index])
+            })
         {
-            app.worker
-                .submit_setting(epoch, DacSetting::Gain(GAIN_LEVELS[index]));
-            self.render_gain(app.worker.settings_snapshot());
+            app.worker.submit_setting(epoch, setting);
+            self.render_settings(app.worker.settings_snapshot());
         }
     }
 
@@ -758,11 +842,51 @@ fn window_dpi(hwnd: HWND) -> u32 {
     if dpi == 0 { 96 } else { dpi }
 }
 
-fn level_name(level: GainLevel) -> &'static str {
-    match level {
-        GainLevel::Low => "Low",
-        GainLevel::Mid => "Mid",
-        GainLevel::High => "High",
+fn setting_label(setting: DacSetting) -> &'static str {
+    match setting {
+        DacSetting::Gain(GainLevel::Low) => "Low",
+        DacSetting::Gain(GainLevel::Mid) => "Mid",
+        DacSetting::Gain(GainLevel::High) => "High",
+        DacSetting::OutputMode(OutputMode::Normal) => "Normal",
+        DacSetting::OutputMode(OutputMode::Boost) => "Boost",
+        DacSetting::Filter(DigitalFilter::Fast) => "Fast",
+        DacSetting::Filter(DigitalFilter::Slow) => "Slow",
+        DacSetting::Filter(DigitalFilter::LowLatencyFast) => "LD Fast",
+        DacSetting::Filter(DigitalFilter::LowLatencySlow) => "LD Slow",
+        DacSetting::Filter(DigitalFilter::Nos) => "NOS",
+    }
+}
+
+fn setting_status(snapshot: &SettingsSnapshot, kind: SettingKind) -> (String, Ink) {
+    let requested = snapshot.requested.filter(|setting| setting.kind() == kind);
+    let last = match kind {
+        SettingKind::Gain => snapshot.last_gain.map(DacSetting::Gain),
+        SettingKind::OutputMode => snapshot.last_output.map(DacSetting::OutputMode),
+        SettingKind::Filter => snapshot.last_filter.map(DacSetting::Filter),
+    };
+    let has_error = matches!(snapshot.error, Some((error_kind, _)) if error_kind == kind);
+    match (requested, last, snapshot.status) {
+        (Some(setting), _, _) => (
+            format!("Sending {}…", setting_label(setting)),
+            Ink::Secondary,
+        ),
+        (_, Some(setting), Status::Read(_)) => (
+            format!("Last sent: {}", setting_label(setting)),
+            Ink::Secondary,
+        ),
+        (_, _, Status::Offline) if has_error => (
+            format!("{} write failed · DAC disconnected", kind.name()),
+            Ink::Warning,
+        ),
+        (_, _, Status::Read(_)) if has_error => (
+            format!("{} write failed · Ready to retry", kind.name()),
+            Ink::Warning,
+        ),
+        (_, _, _) if has_error => (
+            format!("{} write failed · Waiting for DAC", kind.name()),
+            Ink::Warning,
+        ),
+        _ => ("Last sent: —".into(), Ink::Secondary),
     }
 }
 
@@ -864,4 +988,226 @@ unsafe extern "system" fn slider_proc(
         }
     }
     unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ibasso_dc04_pro::dc04::VolumeReading;
+
+    fn read_status() -> Status {
+        Status::Read(VolumeReading {
+            reg_10: 0x32,
+            reg_11: 0x32,
+        })
+    }
+
+    fn base_snapshot(status: Status) -> SettingsSnapshot {
+        SettingsSnapshot {
+            epoch: 1,
+            status,
+            requested: None,
+            last_gain: None,
+            last_output: None,
+            last_filter: None,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn setting_status_covers_all_six_cases_for_each_group() {
+        let cases = [
+            (
+                SettingKind::Gain,
+                DacSetting::Gain(GainLevel::Mid),
+                "Mid",
+                "Gain",
+            ),
+            (
+                SettingKind::OutputMode,
+                DacSetting::OutputMode(OutputMode::Boost),
+                "Boost",
+                "Output mode",
+            ),
+            (
+                SettingKind::Filter,
+                DacSetting::Filter(DigitalFilter::LowLatencySlow),
+                "LD Slow",
+                "Digital filter",
+            ),
+        ];
+
+        for (kind, setting, label, prefix) in cases {
+            let mut sending = base_snapshot(read_status());
+            sending.requested = Some(setting);
+            assert_eq!(
+                setting_status(&sending, kind),
+                (format!("Sending {label}…"), Ink::Secondary)
+            );
+
+            let mut last_sent = base_snapshot(read_status());
+            match setting {
+                DacSetting::Gain(level) => last_sent.last_gain = Some(level),
+                DacSetting::OutputMode(mode) => last_sent.last_output = Some(mode),
+                DacSetting::Filter(filter) => last_sent.last_filter = Some(filter),
+            }
+            assert_eq!(
+                setting_status(&last_sent, kind),
+                (format!("Last sent: {label}"), Ink::Secondary)
+            );
+
+            let mut err_offline = base_snapshot(Status::Offline);
+            err_offline.error = Some((kind, "disconnected".into()));
+            assert_eq!(
+                setting_status(&err_offline, kind),
+                (
+                    format!("{prefix} write failed · DAC disconnected"),
+                    Ink::Warning
+                )
+            );
+
+            let mut err_ready = base_snapshot(read_status());
+            err_ready.error = Some((kind, "failed".into()));
+            assert_eq!(
+                setting_status(&err_ready, kind),
+                (
+                    format!("{prefix} write failed · Ready to retry"),
+                    Ink::Warning
+                )
+            );
+
+            for waiting_status in [
+                Status::Reading,
+                Status::Multiple,
+                Status::Unavailable,
+                Status::Sync,
+            ] {
+                let mut err_waiting = base_snapshot(waiting_status);
+                err_waiting.error = Some((kind, "failed".into()));
+                assert_eq!(
+                    setting_status(&err_waiting, kind),
+                    (
+                        format!("{prefix} write failed · Waiting for DAC"),
+                        Ink::Warning
+                    )
+                );
+            }
+
+            let empty = base_snapshot(read_status());
+            assert_eq!(
+                setting_status(&empty, kind),
+                ("Last sent: —".into(), Ink::Secondary)
+            );
+        }
+    }
+
+    #[test]
+    fn sending_output_mode_preserves_gain_last_sent() {
+        let mut snapshot = base_snapshot(read_status());
+        snapshot.requested = Some(DacSetting::OutputMode(OutputMode::Boost));
+        snapshot.last_gain = Some(GainLevel::High);
+        snapshot.last_output = Some(OutputMode::Normal);
+        snapshot.last_filter = Some(DigitalFilter::Nos);
+
+        assert_eq!(
+            setting_status(&snapshot, SettingKind::Gain),
+            ("Last sent: High".into(), Ink::Secondary)
+        );
+        assert_eq!(
+            setting_status(&snapshot, SettingKind::OutputMode),
+            ("Sending Boost…".into(), Ink::Secondary)
+        );
+        assert_eq!(
+            setting_status(&snapshot, SettingKind::Filter),
+            ("Last sent: NOS".into(), Ink::Secondary)
+        );
+    }
+
+    #[test]
+    fn error_in_one_group_does_not_leak_to_other_groups() {
+        let mut snapshot = base_snapshot(read_status());
+        snapshot.last_gain = Some(GainLevel::Low);
+        snapshot.error = Some((SettingKind::OutputMode, "io error".into()));
+
+        assert_eq!(
+            setting_status(&snapshot, SettingKind::Gain),
+            ("Last sent: Low".into(), Ink::Secondary)
+        );
+        assert_eq!(
+            setting_status(&snapshot, SettingKind::OutputMode),
+            (
+                "Output mode write failed · Ready to retry".into(),
+                Ink::Warning
+            )
+        );
+        assert_eq!(
+            setting_status(&snapshot, SettingKind::Filter),
+            ("Last sent: —".into(), Ink::Secondary)
+        );
+    }
+
+    #[test]
+    fn layout_geometry_at_96_and_144_dpi() {
+        for dpi in [96, 144] {
+            let layout = Layout::new(dpi);
+            assert_eq!(layout.bounds.right, px(360, dpi));
+
+            let cards = [
+                layout.volume_card,
+                layout.groups[0].card,
+                layout.groups[1].card,
+                layout.groups[2].card,
+            ];
+            for card in cards {
+                assert!(card.left < card.right);
+                assert!(card.top < card.bottom);
+                assert!(layout.bounds.left <= card.left && card.right <= layout.bounds.right);
+                assert!(layout.bounds.top <= card.top && card.bottom <= layout.bounds.bottom);
+            }
+            for pair in cards.windows(2) {
+                assert!(
+                    pair[0].bottom < pair[1].top,
+                    "cards overlap at {dpi} DPI: {:?} vs {:?}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+
+            for (group, spec) in layout.groups.iter().zip(SETTING_GROUPS.iter()) {
+                assert_eq!(group.buttons.len(), spec.settings.len());
+                assert!(
+                    group.card.left <= group.label.left && group.label.right <= group.card.right
+                );
+                assert!(
+                    group.card.top <= group.label.top && group.label.bottom <= group.card.bottom
+                );
+                assert!(
+                    group.card.left <= group.status.left && group.status.right <= group.card.right
+                );
+                assert!(
+                    group.card.top <= group.status.top && group.status.bottom <= group.card.bottom
+                );
+
+                for button in &group.buttons {
+                    assert!(button.left < button.right);
+                    assert!(button.top < button.bottom);
+                    assert!(group.card.left <= button.left && button.right <= group.card.right);
+                    assert!(group.card.top <= button.top && button.bottom <= group.card.bottom);
+                    assert!(group.label.bottom <= button.top);
+                    assert!(button.bottom <= group.status.top);
+                }
+                for pair in group.buttons.windows(2) {
+                    assert!(
+                        pair[0].right < pair[1].left,
+                        "buttons overlap at {dpi} DPI: {:?} vs {:?}",
+                        pair[0],
+                        pair[1]
+                    );
+                }
+            }
+
+            let last_card = layout.groups[2].card;
+            assert!(last_card.bottom < layout.bounds.bottom);
+        }
+    }
 }

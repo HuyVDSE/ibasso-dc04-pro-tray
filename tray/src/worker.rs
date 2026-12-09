@@ -40,9 +40,7 @@ pub struct SettingsSnapshot {
     pub status: Status,
     pub requested: Option<DacSetting>,
     pub last_gain: Option<GainLevel>,
-    #[allow(dead_code)]
     pub last_output: Option<OutputMode>,
-    #[allow(dead_code)]
     pub last_filter: Option<DigitalFilter>,
     pub error: Option<(SettingKind, String)>,
 }
