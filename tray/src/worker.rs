@@ -50,7 +50,6 @@ impl Snapshot {
         ) && matches!(self.balance, BalanceState::Known(_))
     }
 
-    #[allow(dead_code)] // Wired to the balance UI in brief 3.
     pub fn balance_adjustable(self) -> bool {
         matches!(
             self.status,
@@ -370,7 +369,6 @@ impl State {
         true
     }
 
-    #[allow(dead_code)] // Wired to the balance UI in brief 3.
     fn submit_balance(&mut self, epoch: u64, balance: Balance) -> bool {
         if self.stop || self.snapshot.epoch != epoch || !self.snapshot.balance_adjustable() {
             return false;
@@ -469,7 +467,6 @@ impl Worker {
         accepted
     }
 
-    #[allow(dead_code)] // Wired to the balance UI in brief 3.
     pub fn submit_balance(&self, epoch: u64, balance: Balance) -> bool {
         let accepted = self.shared.0.lock().unwrap().submit_balance(epoch, balance);
         if accepted {

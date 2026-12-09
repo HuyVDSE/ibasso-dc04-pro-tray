@@ -8,7 +8,7 @@ Bản đã phát hành mới nhất là v0.2.1. App có popup chỉnh volume ph�
 | v0.2.2 | Popup vẽ bằng Direct2D/DirectWrite, theo theme và màu accent Windows, hỗ trợ tương phản cao | Không thay đổi hành vi volume và gain, kiểm tra DPI 100% và 150% | Đang làm, có thể gộp vào v0.3.0 |
 | v0.3.0 | Chọn Output Mode và Digital Filter trong popup | Mỗi lựa chọn có đủ phản hồi HID, volume trước/sau giống nhau | Làm tiếp theo |
 | v0.4.0 | Chỉnh volume bằng phím tắt và thấy mức DAC vừa xác nhận | Phím tắt và lớp hiển thị hoạt động khi popup đóng, kể cả sau khi cắm lại DAC | Dự kiến |
-| v0.5.0 | Chỉnh Channel Balance và vẫn chỉnh được volume khi balance lệch | Mọi đường ghi volume giữ đúng balance, đọc lại khớp cả hai kênh | Dự kiến |
+| v0.5.0 | Chỉnh Channel Balance và vẫn chỉnh được volume khi balance lệch | Mọi đường ghi volume giữ đúng balance, đọc lại khớp cả hai kênh | Đã có code, chờ kiểm chứng trên DAC |
 | v0.6.0 | Bật/tắt Eco Mode | Đường ghi mới được kiểm chứng trên DAC thật | Dự kiến |
 | v0.7.0 | Chọn tai nghe trong menu để áp dụng volume và mức trần đã lưu | Mọi đường chỉnh volume trong app đều tuân theo trần đang chọn | Dự kiến |
 | v0.8.0 | Thấy mức volume khi bấm nút trên thân DAC | Đọc đúng thay đổi khi popup đóng với chi phí chạy nền chấp nhận được | Dự kiến |
