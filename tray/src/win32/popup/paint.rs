@@ -14,7 +14,7 @@ use windows::{
 };
 
 #[derive(Clone, Copy)]
-pub(super) enum TextRole {
+pub(in crate::win32) enum TextRole {
     Title,
     Body,
     Value,
@@ -23,6 +23,7 @@ pub(super) enum TextRole {
 }
 
 struct Formats {
+    factory: IDWriteFactory,
     title: IDWriteTextFormat,
     body: IDWriteTextFormat,
     value: IDWriteTextFormat,
@@ -78,6 +79,7 @@ impl Formats {
                 value: format(13.0, semibold, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
                 status: format(11.5, normal, start)?,
                 button: format(13.0, normal, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+                factory,
             })
         }
     }
@@ -93,7 +95,7 @@ impl Formats {
     }
 }
 
-pub(super) struct Painter {
+pub(in crate::win32) struct Painter {
     factory: ID2D1Factory,
     target: Cell<Option<ID2D1DCRenderTarget>>,
     formats: Formats,
@@ -118,6 +120,24 @@ impl Painter {
                 },
                 ..Default::default()
             })
+        }
+    }
+
+    pub fn text_width(&self, text: &[u16], role: TextRole) -> f32 {
+        unsafe {
+            let Ok(layout) =
+                self.formats
+                    .factory
+                    .CreateTextLayout(text, self.formats.get(role), 4096.0, 4096.0)
+            else {
+                return 0.0;
+            };
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut metrics).is_ok() {
+                metrics.width.max(metrics.widthIncludingTrailingWhitespace)
+            } else {
+                0.0
+            }
         }
     }
 
@@ -162,7 +182,7 @@ impl Painter {
     }
 }
 
-pub(super) struct Canvas<'a> {
+pub(in crate::win32) struct Canvas<'a> {
     target: &'a ID2D1DCRenderTarget,
     brush: &'a ID2D1SolidColorBrush,
     formats: &'a Formats,

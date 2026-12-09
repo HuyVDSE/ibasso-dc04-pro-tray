@@ -77,7 +77,6 @@ impl SettingsSnapshot {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum NudgeOutcome {
     /// DAC readback after the write (or after the read when already at the edge).
     Confirmed(u8),
@@ -88,7 +87,6 @@ pub enum NudgeOutcome {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub struct NudgeFeedback {
     /// Increments for every published outcome so the UI can show each one once.
     pub seq: u64,
@@ -100,7 +98,6 @@ pub struct View {
     pub volume: Snapshot,
     pub settings: SettingsSnapshot,
     pub last_error: Option<String>,
-    #[allow(dead_code)]
     pub nudge: Option<NudgeFeedback>,
 }
 

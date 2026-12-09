@@ -11,7 +11,7 @@ use windows::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Ink {
+pub(in crate::win32) enum Ink {
     Text,
     Secondary,
     Success,
@@ -20,7 +20,7 @@ pub(super) enum Ink {
 
 // Colors are 0xRRGGBB, using the CCT Settings surface and text colors.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Palette {
+pub(in crate::win32) struct Palette {
     pub background: u32,
     pub card: u32,
     pub border: u32,

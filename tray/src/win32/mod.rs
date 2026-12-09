@@ -1,9 +1,11 @@
 mod hotkeys;
+mod osd;
 mod popup;
 mod startup;
 mod tray;
 
 use crate::worker::Worker;
+use osd::Osd;
 use popup::Popup;
 use std::{cell::RefCell, mem::size_of, rc::Rc};
 use windows::{
@@ -29,6 +31,7 @@ thread_local! {
 struct App {
     worker: Worker,
     popup: Popup,
+    osd: Osd,
     icon: tray::Tray,
     hotkeys: hotkeys::Hotkeys,
     taskbar_created: u32,
@@ -90,6 +93,7 @@ pub fn run() -> windows::core::Result<()> {
             None,
         )?;
         let popup = Popup::new(hwnd, module)?;
+        let osd = Osd::new(module)?;
         let icon = tray::Tray::new(hwnd, module)?;
         let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
         if taskbar_created == 0 {
@@ -116,6 +120,7 @@ pub fn run() -> windows::core::Result<()> {
         let app = Rc::new(App {
             worker,
             popup,
+            osd,
             icon,
             hotkeys,
             taskbar_created,
@@ -164,6 +169,7 @@ impl App {
         self.popup.render(view.volume);
         self.popup.render_settings(view.settings);
         self.icon.update(view.volume);
+        self.osd.sync(view.nudge.as_ref());
     }
 
     fn hide(&self) {
@@ -253,6 +259,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             | WM_SYSCOLORCHANGE
             | WM_DWMCOLORIZATIONCOLORCHANGED => {
                 app.popup.theme_changed();
+                app.osd.theme_changed();
                 return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
             }
             WM_NOTIFY => {
@@ -269,8 +276,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     _ => 0,
                 };
                 if delta != 0 {
-                    let epoch = app.worker.view().volume.epoch;
-                    app.worker.nudge(epoch, delta);
+                    let view = app.worker.view();
+                    if !app.worker.nudge(view.volume.epoch, delta) {
+                        app.osd.show_rejected(view.volume.status);
+                    }
                     app.render();
                 }
             }
