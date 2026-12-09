@@ -1,4 +1,4 @@
-use super::{Balance, DacSetting, DigitalFilter, GainLevel, OutputMode};
+use super::{Balance, DacSetting, DigitalFilter, EcoMode, GainLevel, OutputMode};
 
 pub(super) const FPGA_COMMAND: u8 = 0x58;
 pub(super) const VOLUME_COMMAND: u8 = 0x41;
@@ -137,10 +137,24 @@ pub(super) fn setting_writes(setting: DacSetting) -> [[u8; 17]; 2] {
                 DigitalFilter::Nos => 0x22,
             },
         ),
+        DacSetting::EcoMode(mode) => {
+            let code = match mode {
+                EcoMode::Off => 0x00,
+                EcoMode::On => 0x20,
+            };
+            return [eco_custom_write(code), store_write(0x20, 0x12, code)];
+        }
     };
     [
         dac_write(commands[0], 0x60, register, 0, code),
         dac_write(commands[1], 0x62, register, 0, code),
+    ]
+}
+
+// DC04 Pro WebHID writeCustomReg command 0x19 for Eco Mode.
+fn eco_custom_write(code: u8) -> [u8; 17] {
+    [
+        0, 0x19, 0x11, 0x98, 0x2c, 0x02, 0, 0x01, code, 0, 0, 0, 0, 0, 0, 0, 0,
     ]
 }
 
@@ -233,6 +247,32 @@ mod tests {
                 setting.value()
             );
         }
+    }
+
+    #[test]
+    fn builds_both_eco_mode_reports_in_vendor_order() {
+        assert_eq!(
+            setting_writes(DacSetting::EcoMode(EcoMode::Off)),
+            [
+                [
+                    0x00, 0x19, 0x11, 0x98, 0x2c, 0x02, 0x00, 0x01, 0x00, 0, 0, 0, 0, 0, 0, 0, 0
+                ],
+                [
+                    0x00, 0x20, 0x11, 0xa0, 0xa2, 0x00, 0x12, 0x01, 0x00, 0, 0, 0, 0, 0, 0, 0, 0
+                ],
+            ]
+        );
+        assert_eq!(
+            setting_writes(DacSetting::EcoMode(EcoMode::On)),
+            [
+                [
+                    0x00, 0x19, 0x11, 0x98, 0x2c, 0x02, 0x00, 0x01, 0x20, 0, 0, 0, 0, 0, 0, 0, 0
+                ],
+                [
+                    0x00, 0x20, 0x11, 0xa0, 0xa2, 0x00, 0x12, 0x01, 0x20, 0, 0, 0, 0, 0, 0, 0, 0
+                ],
+            ]
+        );
     }
 
     #[test]

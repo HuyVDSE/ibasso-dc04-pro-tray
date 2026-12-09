@@ -4,7 +4,8 @@ pub(super) mod theme;
 use super::{App, app, point, wide};
 use crate::worker::{BalanceState, SettingsSnapshot, Snapshot, Status};
 use ibasso_dc04_pro::dc04::{
-    Balance, DacSetting, DigitalFilter, GainLevel, MAX_TARGET, MIN_TARGET, OutputMode, SettingKind,
+    Balance, DacSetting, DigitalFilter, EcoMode, GainLevel, MAX_TARGET, MIN_TARGET, OutputMode,
+    SettingKind,
 };
 use paint::{Painter, TextRole};
 use std::cell::{Cell, RefCell};
@@ -1046,6 +1047,8 @@ fn setting_label(setting: DacSetting) -> &'static str {
         DacSetting::Filter(DigitalFilter::LowLatencyFast) => "LD Fast",
         DacSetting::Filter(DigitalFilter::LowLatencySlow) => "LD Slow",
         DacSetting::Filter(DigitalFilter::Nos) => "NOS",
+        DacSetting::EcoMode(EcoMode::Off) => "Off",
+        DacSetting::EcoMode(EcoMode::On) => "On",
     }
 }
 

@@ -1,6 +1,6 @@
 use hidapi::HidApi;
 use ibasso_dc04_pro::dc04::{
-    Balance, DacSetting, Device, DigitalFilter, Error, GainLevel, MAX_TARGET, MIN_TARGET,
+    Balance, DacSetting, Device, DigitalFilter, EcoMode, Error, GainLevel, MAX_TARGET, MIN_TARGET,
     OutputMode, SettingKind, VolumeReading,
 };
 use std::{
@@ -65,6 +65,7 @@ pub struct LastSent {
     gain: Option<GainLevel>,
     output: Option<OutputMode>,
     filter: Option<DigitalFilter>,
+    eco: Option<EcoMode>,
 }
 
 impl LastSent {
@@ -73,6 +74,7 @@ impl LastSent {
             SettingKind::Gain => self.gain.map(DacSetting::Gain),
             SettingKind::OutputMode => self.output.map(DacSetting::OutputMode),
             SettingKind::Filter => self.filter.map(DacSetting::Filter),
+            SettingKind::EcoMode => self.eco.map(DacSetting::EcoMode),
         }
     }
 
@@ -81,6 +83,7 @@ impl LastSent {
             DacSetting::Gain(level) => self.gain = Some(level),
             DacSetting::OutputMode(mode) => self.output = Some(mode),
             DacSetting::Filter(filter) => self.filter = Some(filter),
+            DacSetting::EcoMode(mode) => self.eco = Some(mode),
         }
     }
 }
@@ -793,6 +796,7 @@ mod tests {
         last.record(DacSetting::Gain(GainLevel::High));
         last.record(DacSetting::Filter(DigitalFilter::Slow));
         last.record(DacSetting::Gain(GainLevel::Low));
+        last.record(DacSetting::EcoMode(EcoMode::On));
         assert_eq!(
             last.get(SettingKind::Gain),
             Some(DacSetting::Gain(GainLevel::Low))
@@ -801,6 +805,10 @@ mod tests {
         assert_eq!(
             last.get(SettingKind::Filter),
             Some(DacSetting::Filter(DigitalFilter::Slow))
+        );
+        assert_eq!(
+            last.get(SettingKind::EcoMode),
+            Some(DacSetting::EcoMode(EcoMode::On))
         );
     }
 
