@@ -1,5 +1,7 @@
 use hidapi::HidApi;
-use ibasso_dc04_pro::dc04::{Device, Error, GainLevel, MAX_TARGET, MIN_TARGET, VolumeReading};
+use ibasso_dc04_pro::dc04::{
+    DacSetting, Device, Error, GainLevel, MAX_TARGET, MIN_TARGET, VolumeReading,
+};
 use std::{
     sync::{Arc, Condvar, Mutex},
     thread,
@@ -336,7 +338,7 @@ fn run((lock, wake): &(Mutex<State>, Condvar), notify: impl Fn()) {
             Work::WriteGain(level) => device
                 .as_ref()
                 .unwrap()
-                .set_gain(level, active, |_, _| {})
+                .set_setting(DacSetting::Gain(level), active, |_, _| {})
                 .map(|()| Completed::Gain(level)),
         };
 
@@ -424,7 +426,8 @@ mod tests {
         assert!(state.complete(
             0,
             Work::WriteGain(GainLevel::High),
-            Err(Error::GainWriteUnknown {
+            Err(Error::SettingWriteUnknown {
+                setting: DacSetting::Gain(GainLevel::High),
                 command: 0x16,
                 address: 0x62,
                 previous_reply: Some((0x15, 0x60)),

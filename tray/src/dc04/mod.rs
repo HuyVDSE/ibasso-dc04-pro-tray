@@ -29,6 +29,67 @@ impl fmt::Display for GainLevel {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputMode {
+    Normal,
+    Boost,
+}
+
+impl fmt::Display for OutputMode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Normal => "normal",
+            Self::Boost => "boost",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DigitalFilter {
+    Fast,
+    Slow,
+    LowLatencyFast,
+    LowLatencySlow,
+    Nos,
+}
+
+impl fmt::Display for DigitalFilter {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Fast => "fast",
+            Self::Slow => "slow",
+            Self::LowLatencyFast => "ld-fast",
+            Self::LowLatencySlow => "ld-slow",
+            Self::Nos => "nos",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DacSetting {
+    Gain(GainLevel),
+    OutputMode(OutputMode),
+    Filter(DigitalFilter),
+}
+
+impl DacSetting {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Gain(_) => "Gain",
+            Self::OutputMode(_) => "Output mode",
+            Self::Filter(_) => "Digital filter",
+        }
+    }
+
+    pub fn value(self) -> String {
+        match self {
+            Self::Gain(level) => level.to_string(),
+            Self::OutputMode(mode) => mode.to_string(),
+            Self::Filter(filter) => filter.to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VolumeReading {
     pub reg_10: u8,
     pub reg_11: u8,
@@ -158,24 +219,24 @@ impl Device {
         self.change(Target::Step(target), active)
     }
 
-    /// Send both gain reports in order. Progress receives the command and DAC
+    /// Send both DAC setting reports in order. Progress receives the command and DAC
     /// address of each matching reply. Success only confirms those two replies.
-    pub fn set_gain(
+    pub fn set_setting(
         &self,
-        level: GainLevel,
+        setting: DacSetting,
         active: impl Fn() -> bool,
         progress: impl FnMut(u8, u8),
     ) -> Result<(), Error> {
-        send_gain(
+        send_setting(
             |report| {
                 hid::write_report(
                     &self.handle,
                     report,
-                    "sending a gain output report",
+                    "sending a DAC setting output report",
                     self.trace,
                 )
             },
-            level,
+            setting,
             active,
             progress,
         )
@@ -214,21 +275,22 @@ impl Device {
     }
 }
 
-fn send_gain(
+fn send_setting(
     mut write: impl FnMut(&[u8; 17]) -> Result<(), Error>,
-    level: GainLevel,
+    setting: DacSetting,
     active: impl Fn() -> bool,
     mut progress: impl FnMut(u8, u8),
 ) -> Result<(), Error> {
     let mut previous_reply = None;
-    for report in &protocol::gain_writes(level) {
+    for report in &protocol::setting_writes(setting) {
         let (command, address) = (report[1], report[4]);
         let result = if active() {
             write(report)
         } else {
             Err(Error::SessionEnded)
         };
-        result.map_err(|source| Error::GainWriteUnknown {
+        result.map_err(|source| Error::SettingWriteUnknown {
+            setting,
             command,
             address,
             previous_reply,
@@ -327,7 +389,8 @@ pub enum Error {
         command: u8,
         source: Box<Error>,
     },
-    GainWriteUnknown {
+    SettingWriteUnknown {
+        setting: DacSetting,
         command: u8,
         address: u8,
         previous_reply: Option<(u8, u8)>,
@@ -376,15 +439,17 @@ impl fmt::Display for Error {
                 formatter,
                 "{OUTCOME_UNKNOWN}. Volume command 0x{command:02X}: {source}"
             ),
-            Self::GainWriteUnknown {
+            Self::SettingWriteUnknown {
+                setting,
                 command,
                 address,
                 previous_reply,
                 source,
             } => {
+                let name = setting.name();
                 write!(
                     formatter,
-                    "Gain outcome unknown. Gain command 0x{command:02X} (DAC 0x{address:02X}) failed: {source}. "
+                    "{name} outcome unknown. {name} command 0x{command:02X} (DAC 0x{address:02X}) failed: {source}. "
                 )?;
                 if let Some((command, address)) = previous_reply {
                     write!(
@@ -415,7 +480,7 @@ impl StdError for Error {
             Self::Hid { source, .. } => Some(source),
             Self::ReadBeforeWrite(source)
             | Self::VolumeWriteUnknown { source, .. }
-            | Self::GainWriteUnknown { source, .. }
+            | Self::SettingWriteUnknown { source, .. }
             | Self::ReadBackUnknown(source) => Some(source.as_ref()),
             _ => None,
         }
@@ -438,12 +503,12 @@ mod tests {
     #[test]
     fn gain_timeout_on_first_report_skips_second_report() {
         let mut sent = Vec::new();
-        let error = send_gain(
+        let error = send_setting(
             |report| {
                 sent.push(report[1]);
                 Err(Error::Timeout)
             },
-            GainLevel::Low,
+            DacSetting::Gain(GainLevel::Low),
             || true,
             |_, _| panic!("unexpected reply"),
         )
@@ -451,7 +516,7 @@ mod tests {
 
         assert_eq!(sent, [0x15]);
         let message = error.to_string();
-        assert!(message.contains("Gain outcome unknown"));
+        assert!(message.starts_with("Gain outcome unknown. Gain command"));
         assert!(message.contains("0x15 (DAC 0x60) failed: Timed out"));
         assert!(message.contains("Second report was skipped"));
     }
@@ -460,7 +525,7 @@ mod tests {
     fn gain_timeout_on_second_report_preserves_first_reply() {
         let mut sent = Vec::new();
         let mut replies = Vec::new();
-        let error = send_gain(
+        let error = send_setting(
             |report| {
                 sent.push(report[1]);
                 match report[1] {
@@ -469,7 +534,7 @@ mod tests {
                     _ => panic!("unexpected gain command"),
                 }
             },
-            GainLevel::Mid,
+            DacSetting::Gain(GainLevel::Mid),
             || true,
             |command, address| replies.push((command, address)),
         )
@@ -478,7 +543,7 @@ mod tests {
         assert_eq!(sent, [0x15, 0x16]);
         assert_eq!(replies, [(0x15, 0x60)]);
         let message = error.to_string();
-        assert!(message.contains("Gain outcome unknown"));
+        assert!(message.starts_with("Gain outcome unknown. Gain command"));
         assert!(message.contains("0x16 (DAC 0x62) failed: Timed out"));
         assert!(
             message.contains("First report (command 0x15, DAC 0x60) received a matching reply")
@@ -489,12 +554,12 @@ mod tests {
     fn gain_succeeds_after_both_replies() {
         let mut sent = Vec::new();
         let mut replies = Vec::new();
-        send_gain(
+        send_setting(
             |report| {
                 sent.push(report[1]);
                 Ok(())
             },
-            GainLevel::High,
+            DacSetting::Gain(GainLevel::High),
             || true,
             |command, address| replies.push((command, address)),
         )
@@ -508,12 +573,12 @@ mod tests {
     fn gain_stops_if_session_ends_after_first_reply() {
         let active = std::cell::Cell::new(true);
         let mut sent = Vec::new();
-        let error = send_gain(
+        let error = send_setting(
             |report| {
                 sent.push(report[1]);
                 Ok(())
             },
-            GainLevel::High,
+            DacSetting::Gain(GainLevel::High),
             || active.get(),
             |_, _| active.set(false),
         )
@@ -522,10 +587,83 @@ mod tests {
         assert_eq!(sent, [0x15]);
         assert!(matches!(
             error,
-            Error::GainWriteUnknown {
+            Error::SettingWriteUnknown {
+                setting: DacSetting::Gain(GainLevel::High),
                 previous_reply: Some((0x15, 0x60)),
                 source,
                 ..
+            } if matches!(*source, Error::SessionEnded)
+        ));
+    }
+
+    #[test]
+    fn output_mode_timeout_on_second_report_preserves_first_reply() {
+        let mut sent = Vec::new();
+        let mut replies = Vec::new();
+        let error = send_setting(
+            |report| {
+                sent.push(report[1]);
+                match report[1] {
+                    0x17 => Ok(()),
+                    0x18 => Err(Error::Timeout),
+                    _ => panic!("unexpected output mode command"),
+                }
+            },
+            DacSetting::OutputMode(OutputMode::Boost),
+            || true,
+            |command, address| replies.push((command, address)),
+        )
+        .unwrap_err();
+
+        assert_eq!(sent, [0x17, 0x18]);
+        assert_eq!(replies, [(0x17, 0x60)]);
+        let message = error.to_string();
+        assert!(message.starts_with("Output mode outcome unknown"));
+        assert!(message.contains("0x18 (DAC 0x62) failed: Timed out"));
+        assert!(
+            message.contains("First report (command 0x17, DAC 0x60) received a matching reply")
+        );
+        assert!(matches!(
+            error,
+            Error::SettingWriteUnknown {
+                setting: DacSetting::OutputMode(OutputMode::Boost),
+                command: 0x18,
+                address: 0x62,
+                previous_reply: Some((0x17, 0x60)),
+                source,
+            } if matches!(*source, Error::Timeout)
+        ));
+    }
+
+    #[test]
+    fn filter_stops_if_session_ends_after_first_reply() {
+        let active = std::cell::Cell::new(true);
+        let mut sent = Vec::new();
+        let error = send_setting(
+            |report| {
+                sent.push(report[1]);
+                Ok(())
+            },
+            DacSetting::Filter(DigitalFilter::Slow),
+            || active.get(),
+            |_, _| active.set(false),
+        )
+        .unwrap_err();
+
+        assert_eq!(sent, [0x11]);
+        let message = error.to_string();
+        assert!(message.starts_with("Digital filter outcome unknown"));
+        assert!(
+            message.contains("First report (command 0x11, DAC 0x60) received a matching reply")
+        );
+        assert!(matches!(
+            error,
+            Error::SettingWriteUnknown {
+                setting: DacSetting::Filter(DigitalFilter::Slow),
+                command: 0x12,
+                address: 0x62,
+                previous_reply: Some((0x11, 0x60)),
+                source,
             } if matches!(*source, Error::SessionEnded)
         ));
     }

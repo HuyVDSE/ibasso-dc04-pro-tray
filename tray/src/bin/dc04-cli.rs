@@ -1,5 +1,7 @@
 use hidapi::HidApi;
-use ibasso_dc04_pro::dc04::{self, Device, GainLevel, VolumeDownEvent};
+use ibasso_dc04_pro::dc04::{
+    self, DacSetting, Device, DigitalFilter, GainLevel, OutputMode, VolumeDownEvent,
+};
 use std::{
     env,
     error::Error,
@@ -8,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const USAGE: &str = "Usage: dc04-cli <list | get [--raw] | fpga | volume-down [--unplug-test] | volume-set <1..99> | set-gain <low|mid|high> | bench-edge <0|1|100> | --version>\nPrefix get, fpga, or set-gain with --trace to log HID reports to stderr.\nbench-edge is for hardware tests only. Stop playback and unplug headphones first.";
+const USAGE: &str = "Usage: dc04-cli <list | get [--raw] | fpga | volume-down [--unplug-test] | volume-set <1..99> | set-gain <low|mid|high> | set-output <normal|boost> | set-filter <fast|slow|ld-fast|ld-slow|nos> | bench-edge <0|1|100> | --version>\nPrefix get, fpga, set-gain, set-output, or set-filter with --trace to log HID reports to stderr.\nbench-edge is for hardware tests only. Stop playback and unplug headphones first.";
 
 enum Command {
     List,
@@ -16,7 +18,7 @@ enum Command {
     Fpga,
     VolumeDown { unplug_test: bool },
     VolumeSet(u8),
-    SetGain(GainLevel),
+    SetSetting(DacSetting),
     BenchEdge(u8),
 }
 
@@ -59,15 +61,21 @@ fn run(command: Command, trace: bool) -> Result<(), Box<dyn Error>> {
                 Device::open(&api)?.set_volume(step, || true)?
             );
         }
-        Command::SetGain(level) => {
-            Device::open(&api)?.with_hid_trace(trace).set_gain(
-                level,
+        Command::SetSetting(setting) => {
+            let name = setting.name().to_ascii_lowercase();
+            Device::open(&api)?.with_hid_trace(trace).set_setting(
+                setting,
                 || true,
                 |command, address| {
-                    eprintln!("Received matching reply for gain command 0x{command:02X} (DAC 0x{address:02X}).");
+                    eprintln!(
+                        "Received matching reply for {name} command 0x{command:02X} (DAC 0x{address:02X})."
+                    );
                 },
             )?;
-            println!("Sent gain level: {level}");
+            match setting {
+                DacSetting::Gain(level) => println!("Sent gain level: {level}"),
+                _ => println!("Sent {name}: {}", setting.value()),
+            }
         }
         Command::BenchEdge(step) => {
             println!("Verified: {}", Device::open(&api)?.bench_edge(step)?);
@@ -132,9 +140,36 @@ fn main() -> ExitCode {
         (Some("bench-edge"), Some(step @ ("0" | "1" | "100")), None) => {
             Command::BenchEdge(step.parse().unwrap())
         }
-        (Some("set-gain"), Some("low"), None) => Command::SetGain(GainLevel::Low),
-        (Some("set-gain"), Some("mid"), None) => Command::SetGain(GainLevel::Mid),
-        (Some("set-gain"), Some("high"), None) => Command::SetGain(GainLevel::High),
+        (Some("set-gain"), Some("low"), None) => {
+            Command::SetSetting(DacSetting::Gain(GainLevel::Low))
+        }
+        (Some("set-gain"), Some("mid"), None) => {
+            Command::SetSetting(DacSetting::Gain(GainLevel::Mid))
+        }
+        (Some("set-gain"), Some("high"), None) => {
+            Command::SetSetting(DacSetting::Gain(GainLevel::High))
+        }
+        (Some("set-output"), Some("normal"), None) => {
+            Command::SetSetting(DacSetting::OutputMode(OutputMode::Normal))
+        }
+        (Some("set-output"), Some("boost"), None) => {
+            Command::SetSetting(DacSetting::OutputMode(OutputMode::Boost))
+        }
+        (Some("set-filter"), Some("fast"), None) => {
+            Command::SetSetting(DacSetting::Filter(DigitalFilter::Fast))
+        }
+        (Some("set-filter"), Some("slow"), None) => {
+            Command::SetSetting(DacSetting::Filter(DigitalFilter::Slow))
+        }
+        (Some("set-filter"), Some("ld-fast"), None) => {
+            Command::SetSetting(DacSetting::Filter(DigitalFilter::LowLatencyFast))
+        }
+        (Some("set-filter"), Some("ld-slow"), None) => {
+            Command::SetSetting(DacSetting::Filter(DigitalFilter::LowLatencySlow))
+        }
+        (Some("set-filter"), Some("nos"), None) => {
+            Command::SetSetting(DacSetting::Filter(DigitalFilter::Nos))
+        }
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -143,7 +178,7 @@ fn main() -> ExitCode {
     if trace
         && !matches!(
             command,
-            Command::Get { .. } | Command::Fpga | Command::SetGain(_)
+            Command::Get { .. } | Command::Fpga | Command::SetSetting(_)
         )
     {
         eprintln!("{USAGE}");

@@ -1,4 +1,4 @@
-use super::GainLevel;
+use super::{DacSetting, DigitalFilter, GainLevel, OutputMode};
 
 pub(super) const FPGA_COMMAND: u8 = 0x58;
 pub(super) const VOLUME_COMMAND: u8 = 0x41;
@@ -95,15 +95,40 @@ pub(super) fn volume_writes([left, right]: [u8; 2]) -> [[u8; 17]; 10] {
     ]
 }
 
-pub(super) fn gain_writes(level: GainLevel) -> [[u8; 17]; 2] {
-    let code = match level {
-        GainLevel::Low => 0x00,
-        GainLevel::Mid => 0x20,
-        GainLevel::High => 0x31,
+pub(super) fn setting_writes(setting: DacSetting) -> [[u8; 17]; 2] {
+    let (commands, register, code) = match setting {
+        DacSetting::Gain(level) => (
+            [0x15, 0x16],
+            0x08,
+            match level {
+                GainLevel::Low => 0x00,
+                GainLevel::Mid => 0x20,
+                GainLevel::High => 0x31,
+            },
+        ),
+        DacSetting::OutputMode(mode) => (
+            [0x17, 0x18],
+            0x0b,
+            match mode {
+                OutputMode::Normal => 0x1c,
+                OutputMode::Boost => 0x1e,
+            },
+        ),
+        DacSetting::Filter(filter) => (
+            [0x11, 0x12],
+            0x09,
+            match filter {
+                DigitalFilter::Fast => 0x42,
+                DigitalFilter::Slow => 0xc2,
+                DigitalFilter::LowLatencyFast => 0x02,
+                DigitalFilter::LowLatencySlow => 0x82,
+                DigitalFilter::Nos => 0x22,
+            },
+        ),
     };
     [
-        dac_write(0x15, 0x60, 0x08, 0, code),
-        dac_write(0x16, 0x62, 0x08, 0, code),
+        dac_write(commands[0], 0x60, register, 0, code),
+        dac_write(commands[1], 0x62, register, 0, code),
     ]
 }
 
@@ -124,23 +149,76 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_both_gain_reports_in_vendor_order() {
-        for (level, code) in [
-            (GainLevel::Low, 0x00),
-            (GainLevel::Mid, 0x20),
-            (GainLevel::High, 0x31),
+    fn builds_both_setting_reports_in_vendor_order() {
+        for (setting, first_cmd, second_cmd, register, code) in [
+            (DacSetting::Gain(GainLevel::Low), 0x15, 0x16, 0x08, 0x00),
+            (DacSetting::Gain(GainLevel::Mid), 0x15, 0x16, 0x08, 0x20),
+            (DacSetting::Gain(GainLevel::High), 0x15, 0x16, 0x08, 0x31),
+            (
+                DacSetting::OutputMode(OutputMode::Normal),
+                0x17,
+                0x18,
+                0x0b,
+                0x1c,
+            ),
+            (
+                DacSetting::OutputMode(OutputMode::Boost),
+                0x17,
+                0x18,
+                0x0b,
+                0x1e,
+            ),
+            (
+                DacSetting::Filter(DigitalFilter::Fast),
+                0x11,
+                0x12,
+                0x09,
+                0x42,
+            ),
+            (
+                DacSetting::Filter(DigitalFilter::Slow),
+                0x11,
+                0x12,
+                0x09,
+                0xc2,
+            ),
+            (
+                DacSetting::Filter(DigitalFilter::LowLatencyFast),
+                0x11,
+                0x12,
+                0x09,
+                0x02,
+            ),
+            (
+                DacSetting::Filter(DigitalFilter::LowLatencySlow),
+                0x11,
+                0x12,
+                0x09,
+                0x82,
+            ),
+            (
+                DacSetting::Filter(DigitalFilter::Nos),
+                0x11,
+                0x12,
+                0x09,
+                0x22,
+            ),
         ] {
             assert_eq!(
-                gain_writes(level),
+                setting_writes(setting),
                 [
                     [
-                        0, 0x15, 0x11, 0x88, 0x60, 0, 0, 5, 8, 0, 0, 0, code, 0, 0, 0, 0
+                        0, first_cmd, 0x11, 0x88, 0x60, 0, 0, 5, register, 0, 0, 0, code, 0, 0, 0,
+                        0
                     ],
                     [
-                        0, 0x16, 0x11, 0x88, 0x62, 0, 0, 5, 8, 0, 0, 0, code, 0, 0, 0, 0
+                        0, second_cmd, 0x11, 0x88, 0x62, 0, 0, 5, register, 0, 0, 0, code, 0, 0, 0,
+                        0
                     ],
                 ],
-                "{level}"
+                "{} {}",
+                setting.name(),
+                setting.value()
             );
         }
     }
