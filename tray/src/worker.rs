@@ -395,7 +395,6 @@ impl Worker {
         accepted
     }
 
-    #[allow(dead_code)]
     pub fn nudge(&self, epoch: u64, delta: i32) -> bool {
         let accepted = self.shared.0.lock().unwrap().nudge(epoch, delta);
         if accepted {

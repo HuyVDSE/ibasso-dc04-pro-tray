@@ -1,3 +1,4 @@
+mod hotkeys;
 mod popup;
 mod startup;
 mod tray;
@@ -29,6 +30,7 @@ struct App {
     worker: Worker,
     popup: Popup,
     icon: tray::Tray,
+    hotkeys: hotkeys::Hotkeys,
     taskbar_created: u32,
     notification: HDEVNOTIFY,
 }
@@ -110,14 +112,17 @@ pub fn run() -> windows::core::Result<()> {
             let _ = PostMessageW(Some(HWND(address as _)), SNAPSHOT, WPARAM(0), LPARAM(0));
         })
         .map_err(|error| windows::core::Error::new(E_FAIL, error.to_string()))?;
+        let hotkeys = hotkeys::Hotkeys::new(hwnd);
         let app = Rc::new(App {
             worker,
             popup,
             icon,
+            hotkeys,
             taskbar_created,
             notification,
         });
         APP.with(|slot| slot.replace(Some(app.clone())));
+        app.hotkeys.apply();
         app.render();
         app.ensure_tray(hwnd);
 
@@ -257,10 +262,23 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
             }
             WM_DPICHANGED => app.popup.dpi_changed(wp.0 as u16 as u32, lp),
+            WM_HOTKEY => {
+                let delta = match wp.0 as i32 {
+                    hotkeys::ID_VOLUME_UP => 1,
+                    hotkeys::ID_VOLUME_DOWN => -1,
+                    _ => 0,
+                };
+                if delta != 0 {
+                    let epoch = app.worker.view().volume.epoch;
+                    app.worker.nudge(epoch, delta);
+                    app.render();
+                }
+            }
             WM_CLOSE => unsafe {
                 let _ = DestroyWindow(hwnd);
             },
             WM_DESTROY => {
+                app.hotkeys.unregister();
                 app.icon.remove();
                 unsafe {
                     PostQuitMessage(0);

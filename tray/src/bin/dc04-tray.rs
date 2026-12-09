@@ -1,6 +1,9 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
+#[path = "../hotkey.rs"]
+mod hotkey;
+#[cfg(windows)]
 #[path = "../win32/mod.rs"]
 mod win32;
 #[cfg(windows)]
