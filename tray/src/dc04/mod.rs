@@ -65,6 +65,23 @@ impl fmt::Display for DigitalFilter {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingKind {
+    Gain,
+    OutputMode,
+    Filter,
+}
+
+impl SettingKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Gain => "Gain",
+            Self::OutputMode => "Output mode",
+            Self::Filter => "Digital filter",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DacSetting {
     Gain(GainLevel),
     OutputMode(OutputMode),
@@ -72,12 +89,16 @@ pub enum DacSetting {
 }
 
 impl DacSetting {
-    pub fn name(self) -> &'static str {
+    pub fn kind(self) -> SettingKind {
         match self {
-            Self::Gain(_) => "Gain",
-            Self::OutputMode(_) => "Output mode",
-            Self::Filter(_) => "Digital filter",
+            Self::Gain(_) => SettingKind::Gain,
+            Self::OutputMode(_) => SettingKind::OutputMode,
+            Self::Filter(_) => SettingKind::Filter,
         }
+    }
+
+    pub fn name(self) -> &'static str {
+        self.kind().name()
     }
 
     pub fn value(self) -> String {

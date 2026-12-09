@@ -2,8 +2,8 @@ mod paint;
 mod theme;
 
 use super::{App, app, point, wide};
-use crate::worker::{GainSnapshot, Snapshot, Status};
-use ibasso_dc04_pro::dc04::{GainLevel, MAX_TARGET, MIN_TARGET};
+use crate::worker::{SettingsSnapshot, Snapshot, Status};
+use ibasso_dc04_pro::dc04::{DacSetting, GainLevel, MAX_TARGET, MIN_TARGET, SettingKind};
 use paint::{Painter, TextRole};
 use std::cell::Cell;
 use theme::{Ink, Palette};
@@ -529,8 +529,8 @@ impl Popup {
         });
     }
 
-    pub fn render_gain(&self, snapshot: GainSnapshot) {
-        let epoch = snapshot.can_set_gain().then_some(snapshot.epoch);
+    pub fn render_gain(&self, snapshot: SettingsSnapshot) {
+        let epoch = snapshot.can_set().then_some(snapshot.epoch);
         if self.gain_epoch.replace(epoch).is_some() != epoch.is_some() {
             for button in self.gain_buttons {
                 unsafe {
@@ -538,29 +538,28 @@ impl Popup {
                 }
             }
         }
-        let status = match (snapshot.requested, snapshot.last_sent, snapshot.status) {
+        let requested = match snapshot.requested {
+            Some(DacSetting::Gain(level)) => Some(level),
+            _ => None,
+        };
+        let gain_error = matches!(snapshot.error, Some((SettingKind::Gain, _)));
+        let status = match (requested, snapshot.last_gain, snapshot.status) {
             (Some(level), _, _) => ("Sending ", Some(level), Ink::Secondary),
             (_, Some(level), Status::Read(_)) => ("Last sent: ", Some(level), Ink::Secondary),
-            (_, _, Status::Offline) if snapshot.error.is_some() => {
+            (_, _, Status::Offline) if gain_error => {
                 ("Gain write failed · DAC disconnected", None, Ink::Warning)
             }
-            (_, _, Status::Read(_)) if snapshot.error.is_some() => {
+            (_, _, Status::Read(_)) if gain_error => {
                 ("Gain write failed · Ready to retry", None, Ink::Warning)
             }
-            (_, _, _) if snapshot.error.is_some() => {
-                ("Gain write failed · Waiting for DAC", None, Ink::Warning)
-            }
+            (_, _, _) if gain_error => ("Gain write failed · Waiting for DAC", None, Ink::Warning),
             _ => ("Last sent: —", None, Ink::Secondary),
         };
         if self.gain_displayed.replace(status) != status {
             let (prefix, level, _) = status;
             let label = match level {
                 Some(level) => {
-                    let suffix = if snapshot.requested.is_some() {
-                        "…"
-                    } else {
-                        ""
-                    };
+                    let suffix = if requested.is_some() { "…" } else { "" };
                     format!("{prefix}{}{suffix}", level_name(level))
                 }
                 None => prefix.into(),
@@ -578,8 +577,9 @@ impl Popup {
                 .iter()
                 .position(|&button| button.0 as isize == lp.0)
         {
-            app.worker.submit_gain(epoch, GAIN_LEVELS[index]);
-            self.render_gain(app.worker.gain_snapshot());
+            app.worker
+                .submit_setting(epoch, DacSetting::Gain(GAIN_LEVELS[index]));
+            self.render_gain(app.worker.settings_snapshot());
         }
     }
 

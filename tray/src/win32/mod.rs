@@ -157,7 +157,7 @@ impl App {
     fn render(&self) {
         let snapshot = self.worker.snapshot();
         self.popup.render(snapshot);
-        self.popup.render_gain(self.worker.gain_snapshot());
+        self.popup.render_gain(self.worker.settings_snapshot());
         self.icon.update(snapshot);
     }
 

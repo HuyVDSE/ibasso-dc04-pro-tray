@@ -1,6 +1,7 @@
 use hidapi::HidApi;
 use ibasso_dc04_pro::dc04::{
-    DacSetting, Device, Error, GainLevel, MAX_TARGET, MIN_TARGET, VolumeReading,
+    DacSetting, Device, DigitalFilter, Error, GainLevel, MAX_TARGET, MIN_TARGET, OutputMode,
+    SettingKind, VolumeReading,
 };
 use std::{
     sync::{Arc, Condvar, Mutex},
@@ -34,31 +35,37 @@ impl Snapshot {
     }
 }
 
-pub struct GainSnapshot {
+pub struct SettingsSnapshot {
     pub epoch: u64,
     pub status: Status,
-    pub requested: Option<GainLevel>,
-    pub last_sent: Option<GainLevel>,
-    pub error: Option<String>,
+    pub requested: Option<DacSetting>,
+    pub last_gain: Option<GainLevel>,
+    #[allow(dead_code)]
+    pub last_output: Option<OutputMode>,
+    #[allow(dead_code)]
+    pub last_filter: Option<DigitalFilter>,
+    pub error: Option<(SettingKind, String)>,
 }
 
-impl GainSnapshot {
-    pub fn can_set_gain(&self) -> bool {
+impl SettingsSnapshot {
+    pub fn can_set(&self) -> bool {
         matches!(self.status, Status::Read(_)) && self.requested.is_none()
     }
 }
 
 #[derive(Default)]
-struct GainState {
-    pending: Option<GainLevel>,
-    requested: Option<GainLevel>,
-    last_sent: Option<GainLevel>,
-    error: Option<String>,
+struct SettingsState {
+    pending: Option<DacSetting>,
+    requested: Option<DacSetting>,
+    last_gain: Option<GainLevel>,
+    last_output: Option<OutputMode>,
+    last_filter: Option<DigitalFilter>,
+    error: Option<(SettingKind, String)>,
 }
 
 struct State {
     snapshot: Snapshot,
-    gain: GainState,
+    settings: SettingsState,
     last_error: Option<String>,
     pending: Option<u8>,
     visible: bool,
@@ -74,7 +81,7 @@ impl State {
                 status: Status::Reading,
                 requested: None,
             },
-            gain: GainState::default(),
+            settings: SettingsState::default(),
             last_error: None,
             pending: None,
             visible: false,
@@ -85,9 +92,11 @@ impl State {
 
     fn invalidate(&mut self, status: Status) {
         self.invalidate_volume(status);
-        self.gain.pending = None;
-        self.gain.requested = None;
-        self.gain.last_sent = None;
+        self.settings.pending = None;
+        self.settings.requested = None;
+        self.settings.last_gain = None;
+        self.settings.last_output = None;
+        self.settings.last_filter = None;
         // Keep the previous write error available after reconnect or a successful read.
     }
 
@@ -98,27 +107,29 @@ impl State {
         self.pending = None;
     }
 
-    fn gain_snapshot(&self) -> GainSnapshot {
-        GainSnapshot {
+    fn settings_snapshot(&self) -> SettingsSnapshot {
+        SettingsSnapshot {
             epoch: self.snapshot.epoch,
             status: self.snapshot.status,
-            requested: self.gain.requested,
-            last_sent: self.gain.last_sent,
-            error: self.gain.error.clone(),
+            requested: self.settings.requested,
+            last_gain: self.settings.last_gain,
+            last_output: self.settings.last_output,
+            last_filter: self.settings.last_filter,
+            error: self.settings.error.clone(),
         }
     }
 
-    fn submit_gain(&mut self, epoch: u64, level: GainLevel) -> bool {
+    fn submit_setting(&mut self, epoch: u64, setting: DacSetting) -> bool {
         if self.stop
             || self.snapshot.epoch != epoch
             || !matches!(self.snapshot.status, Status::Read(_))
-            || self.gain.requested.is_some()
+            || self.settings.requested.is_some()
         {
             return false;
         }
-        self.gain.pending = Some(level);
-        self.gain.requested = Some(level);
-        self.gain.error = None;
+        self.settings.pending = Some(setting);
+        self.settings.requested = Some(setting);
+        self.settings.error = None;
         true
     }
 
@@ -138,14 +149,18 @@ impl State {
                     self.refresh = false;
                 }
             }
-            Ok(Completed::Gain(level)) => {
-                self.gain.requested = None;
-                self.gain.last_sent = Some(level);
+            Ok(Completed::Setting(setting)) => {
+                self.settings.requested = None;
+                match setting {
+                    DacSetting::Gain(level) => self.settings.last_gain = Some(level),
+                    DacSetting::OutputMode(mode) => self.settings.last_output = Some(mode),
+                    DacSetting::Filter(filter) => self.settings.last_filter = Some(filter),
+                }
             }
             Err(error) => {
                 let detail = error.to_string();
-                if matches!(work, Work::WriteGain(_)) {
-                    self.gain.error = Some(detail.clone());
+                if let Work::WriteSetting(setting) = work {
+                    self.settings.error = Some((setting.kind(), detail.clone()));
                 }
                 self.last_error = Some(detail);
                 let status = match error {
@@ -213,12 +228,12 @@ impl Worker {
         self.shared.0.lock().unwrap().last_error.clone()
     }
 
-    pub fn gain_snapshot(&self) -> GainSnapshot {
-        self.shared.0.lock().unwrap().gain_snapshot()
+    pub fn settings_snapshot(&self) -> SettingsSnapshot {
+        self.shared.0.lock().unwrap().settings_snapshot()
     }
 
-    pub fn submit_gain(&self, epoch: u64, level: GainLevel) -> bool {
-        let accepted = self.shared.0.lock().unwrap().submit_gain(epoch, level);
+    pub fn submit_setting(&self, epoch: u64, setting: DacSetting) -> bool {
+        let accepted = self.shared.0.lock().unwrap().submit_setting(epoch, setting);
         if accepted {
             self.shared.1.notify_one();
         }
@@ -261,12 +276,12 @@ enum Work {
     Open,
     Read,
     Write(u8),
-    WriteGain(GainLevel),
+    WriteSetting(DacSetting),
 }
 
 enum Completed {
     Volume(VolumeReading),
-    Gain(GainLevel),
+    Setting(DacSetting),
 }
 
 fn run((lock, wake): &(Mutex<State>, Condvar), notify: impl Fn()) {
@@ -285,8 +300,8 @@ fn run((lock, wake): &(Mutex<State>, Condvar), notify: impl Fn()) {
                     epoch = state.snapshot.epoch;
                     break Work::Open;
                 }
-                if let Some(level) = state.gain.pending.take() {
-                    break Work::WriteGain(level);
+                if let Some(setting) = state.settings.pending.take() {
+                    break Work::WriteSetting(setting);
                 }
                 if let Some(step) = state.pending.take() {
                     break Work::Write(step);
@@ -335,11 +350,11 @@ fn run((lock, wake): &(Mutex<State>, Condvar), notify: impl Fn()) {
                 .unwrap()
                 .set_volume(step, active)
                 .map(Completed::Volume),
-            Work::WriteGain(level) => device
+            Work::WriteSetting(setting) => device
                 .as_ref()
                 .unwrap()
-                .set_setting(DacSetting::Gain(level), active, |_, _| {})
-                .map(|()| Completed::Gain(level)),
+                .set_setting(setting, active, |_, _| {})
+                .map(|()| Completed::Setting(setting)),
         };
 
         let close = result.is_err();
@@ -373,30 +388,33 @@ mod tests {
     #[test]
     fn gain_lifecycle_tracks_requests_and_only_records_completed_writes() {
         let mut state = State::new();
-        assert!(!state.gain_snapshot().can_set_gain());
-        assert!(!state.submit_gain(0, GainLevel::High));
+        assert!(!state.settings_snapshot().can_set());
+        assert!(!state.submit_setting(0, DacSetting::Gain(GainLevel::High)));
         ready(&mut state);
-        let initial = state.gain_snapshot();
-        assert!(initial.can_set_gain());
-        assert_eq!(initial.last_sent, None);
-        assert_eq!(state.gain.pending, None);
+        let initial = state.settings_snapshot();
+        assert!(initial.can_set());
+        assert_eq!(initial.last_gain, None);
+        assert_eq!(state.settings.pending, None);
 
-        assert!(state.submit_gain(0, GainLevel::Mid));
-        assert_eq!(state.gain.pending.take(), Some(GainLevel::Mid));
-        let sending = state.gain_snapshot();
-        assert_eq!(sending.requested, Some(GainLevel::Mid));
-        assert_eq!(sending.last_sent, None);
-        assert!(!sending.can_set_gain());
-        assert!(!state.submit_gain(0, GainLevel::Low));
+        assert!(state.submit_setting(0, DacSetting::Gain(GainLevel::Mid)));
+        assert_eq!(
+            state.settings.pending.take(),
+            Some(DacSetting::Gain(GainLevel::Mid))
+        );
+        let sending = state.settings_snapshot();
+        assert_eq!(sending.requested, Some(DacSetting::Gain(GainLevel::Mid)));
+        assert_eq!(sending.last_gain, None);
+        assert!(!sending.can_set());
+        assert!(!state.submit_setting(0, DacSetting::Gain(GainLevel::Low)));
         assert!(state.complete(
             0,
-            Work::WriteGain(GainLevel::Mid),
-            Ok(Completed::Gain(GainLevel::Mid)),
+            Work::WriteSetting(DacSetting::Gain(GainLevel::Mid)),
+            Ok(Completed::Setting(DacSetting::Gain(GainLevel::Mid))),
         ));
-        let sent = state.gain_snapshot();
-        assert!(sent.can_set_gain());
+        let sent = state.settings_snapshot();
+        assert!(sent.can_set());
         assert_eq!(sent.requested, None);
-        assert_eq!(sent.last_sent, Some(GainLevel::Mid));
+        assert_eq!(sent.last_gain, Some(GainLevel::Mid));
 
         // Volume changes and polling on the same handle leave gain history intact.
         state.confirm(VolumeReading {
@@ -404,28 +422,34 @@ mod tests {
             reg_11: 0x5d,
         });
         assert!(!state.snapshot.adjustable());
-        assert!(state.gain_snapshot().can_set_gain());
-        assert_eq!(state.gain_snapshot().last_sent, Some(GainLevel::Mid));
+        assert!(state.settings_snapshot().can_set());
+        assert_eq!(state.settings_snapshot().last_gain, Some(GainLevel::Mid));
         ready(&mut state);
-        assert_eq!(state.gain_snapshot().last_sent, Some(GainLevel::Mid));
+        assert_eq!(state.settings_snapshot().last_gain, Some(GainLevel::Mid));
     }
 
     #[test]
     fn partial_gain_failure_clears_request_and_retains_error_after_recovery() {
         let mut state = State::new();
         ready(&mut state);
-        assert!(state.submit_gain(0, GainLevel::Low));
-        assert_eq!(state.gain.pending.take(), Some(GainLevel::Low));
+        assert!(state.submit_setting(0, DacSetting::Gain(GainLevel::Low)));
+        assert_eq!(
+            state.settings.pending.take(),
+            Some(DacSetting::Gain(GainLevel::Low))
+        );
         state.complete(
             0,
-            Work::WriteGain(GainLevel::Low),
-            Ok(Completed::Gain(GainLevel::Low)),
+            Work::WriteSetting(DacSetting::Gain(GainLevel::Low)),
+            Ok(Completed::Setting(DacSetting::Gain(GainLevel::Low))),
         );
-        assert!(state.submit_gain(0, GainLevel::High));
-        assert_eq!(state.gain.pending.take(), Some(GainLevel::High));
+        assert!(state.submit_setting(0, DacSetting::Gain(GainLevel::High)));
+        assert_eq!(
+            state.settings.pending.take(),
+            Some(DacSetting::Gain(GainLevel::High))
+        );
         assert!(state.complete(
             0,
-            Work::WriteGain(GainLevel::High),
+            Work::WriteSetting(DacSetting::Gain(GainLevel::High)),
             Err(Error::SettingWriteUnknown {
                 setting: DacSetting::Gain(GainLevel::High),
                 command: 0x16,
@@ -434,15 +458,16 @@ mod tests {
                 source: Box::new(Error::Timeout),
             }),
         ));
-        let failed = state.gain_snapshot();
+        let failed = state.settings_snapshot();
         assert_eq!(failed.status, Status::Sync);
-        assert!(!failed.can_set_gain());
+        assert!(!failed.can_set());
         assert_eq!(failed.requested, None);
-        assert_eq!(failed.last_sent, None);
-        let detail = failed.error.unwrap();
+        assert_eq!(failed.last_gain, None);
+        let (kind, detail) = failed.error.unwrap();
+        assert_eq!(kind, SettingKind::Gain);
         assert!(detail.contains("Gain outcome unknown"));
         assert!(detail.contains("First report (command 0x15, DAC 0x60) received a matching reply"));
-        assert_eq!(state.gain.pending, None);
+        assert_eq!(state.settings.pending, None);
 
         assert!(state.complete(
             failed.epoch,
@@ -452,49 +477,171 @@ mod tests {
                 reg_11: 0x5c
             })),
         ));
-        let recovered = state.gain_snapshot();
-        assert!(recovered.can_set_gain());
-        assert_eq!(recovered.error.as_deref(), Some(detail.as_str()));
+        let recovered = state.settings_snapshot();
+        assert!(recovered.can_set());
+        assert_eq!(recovered.error, Some((SettingKind::Gain, detail)));
         assert!(state.last_error.is_none());
-        assert!(state.submit_gain(recovered.epoch, GainLevel::Mid));
-        assert!(state.gain_snapshot().error.is_none());
+        assert!(state.submit_setting(recovered.epoch, DacSetting::Gain(GainLevel::Mid)));
+        assert!(state.settings_snapshot().error.is_none());
     }
 
     #[test]
     fn reconnect_drops_queued_gain_and_rejects_a_late_result_during_new_write() {
         let mut state = State::new();
         ready(&mut state);
-        assert!(state.submit_gain(0, GainLevel::High));
+        assert!(state.submit_setting(0, DacSetting::Gain(GainLevel::High)));
         state.invalidate(Status::Reading);
-        assert_eq!(state.gain.pending, None);
-        assert!(!state.gain_snapshot().can_set_gain());
+        assert_eq!(state.settings.pending, None);
+        assert!(!state.settings_snapshot().can_set());
 
         ready(&mut state);
-        assert!(state.submit_gain(1, GainLevel::Low));
-        assert_eq!(state.gain.pending.take(), Some(GainLevel::Low));
+        assert!(state.submit_setting(1, DacSetting::Gain(GainLevel::Low)));
+        assert_eq!(
+            state.settings.pending.take(),
+            Some(DacSetting::Gain(GainLevel::Low))
+        );
         state.complete(
             1,
-            Work::WriteGain(GainLevel::Low),
-            Ok(Completed::Gain(GainLevel::Low)),
+            Work::WriteSetting(DacSetting::Gain(GainLevel::Low)),
+            Ok(Completed::Setting(DacSetting::Gain(GainLevel::Low))),
         );
-        assert!(state.submit_gain(1, GainLevel::High));
-        assert_eq!(state.gain.pending.take(), Some(GainLevel::High));
+        assert!(state.submit_setting(1, DacSetting::Gain(GainLevel::High)));
+        assert_eq!(
+            state.settings.pending.take(),
+            Some(DacSetting::Gain(GainLevel::High))
+        );
         state.invalidate(Status::Reading);
         assert!(!state.active(1));
-        assert_eq!(state.gain_snapshot().last_sent, None);
-        assert_eq!(state.gain_snapshot().requested, None);
+        assert_eq!(state.settings_snapshot().last_gain, None);
+        assert_eq!(state.settings_snapshot().requested, None);
         ready(&mut state);
-        assert!(!state.submit_gain(1, GainLevel::High));
-        assert!(state.submit_gain(2, GainLevel::Mid));
-        for late in [Ok(Completed::Gain(GainLevel::High)), Err(Error::Timeout)] {
-            assert!(!state.complete(1, Work::WriteGain(GainLevel::High), late));
+        assert!(!state.submit_setting(1, DacSetting::Gain(GainLevel::High)));
+        assert!(state.submit_setting(2, DacSetting::Gain(GainLevel::Mid)));
+        for late in [
+            Ok(Completed::Setting(DacSetting::Gain(GainLevel::High))),
+            Err(Error::Timeout),
+        ] {
+            assert!(!state.complete(
+                1,
+                Work::WriteSetting(DacSetting::Gain(GainLevel::High)),
+                late,
+            ));
         }
-        let current = state.gain_snapshot();
-        assert_eq!(current.requested, Some(GainLevel::Mid));
-        assert_eq!(current.last_sent, None);
+        let current = state.settings_snapshot();
+        assert_eq!(current.requested, Some(DacSetting::Gain(GainLevel::Mid)));
+        assert_eq!(current.last_gain, None);
         assert!(current.error.is_none());
-        assert!(!current.can_set_gain());
-        assert_eq!(state.gain.pending, Some(GainLevel::Mid));
+        assert!(!current.can_set());
+        assert_eq!(
+            state.settings.pending,
+            Some(DacSetting::Gain(GainLevel::Mid))
+        );
+    }
+
+    #[test]
+    fn rejects_output_mode_while_gain_write_is_requested() {
+        let mut state = State::new();
+        ready(&mut state);
+        assert!(state.submit_setting(0, DacSetting::Gain(GainLevel::High)));
+        assert!(!state.settings_snapshot().can_set());
+        assert!(!state.submit_setting(0, DacSetting::OutputMode(OutputMode::Boost)));
+        assert!(!state.submit_setting(0, DacSetting::Filter(DigitalFilter::Nos)));
+        assert_eq!(
+            state.settings_snapshot().requested,
+            Some(DacSetting::Gain(GainLevel::High))
+        );
+    }
+
+    #[test]
+    fn completing_output_mode_only_updates_last_output() {
+        let mut state = State::new();
+        ready(&mut state);
+        let boost = DacSetting::OutputMode(OutputMode::Boost);
+        assert!(state.submit_setting(0, boost));
+        assert_eq!(state.settings.pending.take(), Some(boost));
+        assert!(state.complete(0, Work::WriteSetting(boost), Ok(Completed::Setting(boost)),));
+        let snapshot = state.settings_snapshot();
+        assert_eq!(snapshot.last_output, Some(OutputMode::Boost));
+        assert_eq!(snapshot.last_gain, None);
+        assert_eq!(snapshot.last_filter, None);
+        assert_eq!(snapshot.requested, None);
+        assert!(snapshot.can_set());
+    }
+
+    #[test]
+    fn filter_write_error_sets_filter_kind_and_invalidate_clears_all_last_sent() {
+        let mut state = State::new();
+        ready(&mut state);
+        for setting in [
+            DacSetting::Gain(GainLevel::Mid),
+            DacSetting::OutputMode(OutputMode::Normal),
+            DacSetting::Filter(DigitalFilter::Fast),
+        ] {
+            assert!(state.submit_setting(0, setting));
+            assert_eq!(state.settings.pending.take(), Some(setting));
+            assert!(state.complete(
+                0,
+                Work::WriteSetting(setting),
+                Ok(Completed::Setting(setting)),
+            ));
+        }
+        let before_error = state.settings_snapshot();
+        assert_eq!(before_error.last_gain, Some(GainLevel::Mid));
+        assert_eq!(before_error.last_output, Some(OutputMode::Normal));
+        assert_eq!(before_error.last_filter, Some(DigitalFilter::Fast));
+
+        let filter = DacSetting::Filter(DigitalFilter::Nos);
+        assert!(state.submit_setting(0, filter));
+        assert_eq!(state.settings.pending.take(), Some(filter));
+        assert!(state.complete(
+            0,
+            Work::WriteSetting(filter),
+            Err(Error::SettingWriteUnknown {
+                setting: filter,
+                command: 0x11,
+                address: 0x60,
+                previous_reply: None,
+                source: Box::new(Error::Timeout),
+            }),
+        ));
+        let failed = state.settings_snapshot();
+        assert_eq!(failed.last_gain, None);
+        assert_eq!(failed.last_output, None);
+        assert_eq!(failed.last_filter, None);
+        let (kind, detail) = failed.error.unwrap();
+        assert_eq!(kind, SettingKind::Filter);
+        assert!(detail.contains("Digital filter outcome unknown"));
+
+        // Explicit invalidate also clears any last_* while retaining the error.
+        ready(&mut state);
+        let epoch = state.settings_snapshot().epoch;
+        state.invalidate(Status::Reading);
+        let after = state.settings_snapshot();
+        assert_eq!(after.epoch, epoch + 1);
+        assert_eq!(after.last_gain, None);
+        assert_eq!(after.last_output, None);
+        assert_eq!(after.last_filter, None);
+        assert_eq!(after.error, Some((SettingKind::Filter, detail)));
+    }
+
+    #[test]
+    fn late_setting_result_after_epoch_change_is_ignored() {
+        let mut state = State::new();
+        ready(&mut state);
+        let boost = DacSetting::OutputMode(OutputMode::Boost);
+        assert!(state.submit_setting(0, boost));
+        assert_eq!(state.settings.pending.take(), Some(boost));
+        state.invalidate(Status::Reading);
+        ready(&mut state);
+
+        assert!(!state.complete(0, Work::WriteSetting(boost), Ok(Completed::Setting(boost)),));
+        assert!(!state.complete(0, Work::WriteSetting(boost), Err(Error::Timeout)));
+        let snapshot = state.settings_snapshot();
+        assert_eq!(snapshot.epoch, 1);
+        assert_eq!(snapshot.last_output, None);
+        assert_eq!(snapshot.requested, None);
+        assert!(snapshot.error.is_none());
+        assert!(snapshot.can_set());
     }
 
     #[test]
