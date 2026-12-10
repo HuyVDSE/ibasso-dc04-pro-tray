@@ -2,13 +2,18 @@ mod hid;
 mod protocol;
 
 use hidapi::{HidApi, HidDevice, HidError};
-use std::{error::Error as StdError, fmt, str::FromStr};
+use std::{cell::Cell, error::Error as StdError, fmt, str::FromStr, time::Duration};
 
 pub use hid::collections;
+
+pub fn is_button_event(input: &[u8]) -> bool {
+    protocol::is_button_event(input)
+}
 
 pub struct Device {
     handle: HidDevice,
     trace: bool,
+    button_seen: Cell<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -288,6 +293,7 @@ impl Device {
                 source,
             })?,
             trace: false,
+            button_seen: Cell::new(false),
         })
     }
 
@@ -297,6 +303,28 @@ impl Device {
         self
     }
 
+    /// Return whether a hardware button event was observed during an earlier HID
+    /// exchange and clear the flag.
+    pub fn take_button_event(&self) -> bool {
+        self.button_seen.replace(false)
+    }
+
+    /// Wait passively for input reports without writing to the DAC. Reads once with
+    /// `timeout` and then drains queued reports with zero timeout (up to 64 reports).
+    pub fn wait_button_event(&self, timeout: Duration) -> Result<bool, Error> {
+        drain_button_events(
+            |wait, buffer| hid::read_input(&self.handle, wait, buffer),
+            timeout,
+            &self.button_seen,
+            self.trace,
+        )
+    }
+
+    /// Read a single raw input report without sending any output report.
+    pub fn watch_input(&self, timeout: Duration, buffer: &mut [u8]) -> Result<usize, Error> {
+        hid::read_input(&self.handle, timeout, buffer)
+    }
+
     /// Read the FPGA version over the same HID collection used by the iBasso web app.
     pub fn fpga_version(&self) -> Result<u8, Error> {
         hid::query(
@@ -304,6 +332,7 @@ impl Device {
             &protocol::FPGA_QUERY,
             protocol::FPGA_COMMAND,
             self.trace,
+            &self.button_seen,
         )
     }
 
@@ -333,6 +362,7 @@ impl Device {
                     report,
                     "sending a volume output report",
                     self.trace,
+                    &self.button_seen,
                 )
             },
             Target::Down,
@@ -396,6 +426,7 @@ impl Device {
                     report,
                     "sending a DAC setting output report",
                     self.trace,
+                    &self.button_seen,
                 )
             },
             setting,
@@ -423,6 +454,7 @@ impl Device {
                     report,
                     "sending a volume output report",
                     self.trace,
+                    &self.button_seen,
                 )
             },
             plan,
@@ -439,6 +471,7 @@ impl Device {
                     report,
                     "sending a volume output report",
                     self.trace,
+                    &self.button_seen,
                 )
             },
             target,
@@ -453,8 +486,41 @@ impl Device {
             &protocol::volume_query(register),
             protocol::VOLUME_COMMAND,
             self.trace,
+            &self.button_seen,
         )
     }
+}
+
+const MAX_DRAIN_REPORTS: usize = 64;
+
+fn drain_button_events(
+    mut read: impl FnMut(Duration, &mut [u8]) -> Result<usize, Error>,
+    timeout: Duration,
+    button_seen: &Cell<bool>,
+    trace: bool,
+) -> Result<bool, Error> {
+    let mut saw_button = button_seen.get();
+    let mut buffer = [0; 256];
+    for index in 0..MAX_DRAIN_REPORTS {
+        let wait = if index == 0 { timeout } else { Duration::ZERO };
+        let size = read(wait, &mut buffer)?;
+        if size == 0 {
+            break;
+        }
+        if protocol::is_button_event(&buffer[..size]) {
+            saw_button = true;
+            if trace {
+                eprintln!(
+                    "HID IN button event ({size} bytes): {:02X?}",
+                    &buffer[..size]
+                );
+            }
+        } else if trace {
+            eprintln!("HID IN ignored ({size} bytes): {:02X?}", &buffer[..size]);
+        }
+    }
+    button_seen.set(false);
+    Ok(saw_button)
 }
 
 fn send_setting(
@@ -1539,5 +1605,158 @@ mod tests {
             .unwrap_err();
             assert!(matches!(err, Error::BalanceUnknown(r) if r == unknown));
         }
+    }
+
+    fn button_report() -> [u8; 32] {
+        let mut report = [0; 32];
+        report[4..6].copy_from_slice(&[0xfe, 0x01]);
+        report
+    }
+
+    fn other_report() -> [u8; 32] {
+        let mut report = [0; 32];
+        report[6..10].copy_from_slice(&[0x41, 0x01, 0x5c, 0x5c]);
+        report
+    }
+
+    #[test]
+    fn device_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Device>();
+    }
+
+    #[test]
+    fn drain_returns_false_after_single_read_when_no_report_arrives() {
+        let initial_timeout = Duration::from_millis(120);
+        let button_seen = Cell::new(false);
+        let mut timeouts = Vec::new();
+
+        let result = drain_button_events(
+            |timeout, _buffer| {
+                timeouts.push(timeout);
+                Ok(0)
+            },
+            initial_timeout,
+            &button_seen,
+            false,
+        )
+        .unwrap();
+
+        assert!(!result);
+        assert_eq!(timeouts, [initial_timeout]);
+    }
+
+    #[test]
+    fn drain_uses_zero_timeout_after_first_read_and_detects_button_event() {
+        let initial_timeout = Duration::from_millis(120);
+        let button_seen = Cell::new(false);
+        let mut reports = [other_report(), button_report()].into_iter();
+        let mut timeouts = Vec::new();
+
+        let result = drain_button_events(
+            |timeout, buffer| {
+                timeouts.push(timeout);
+                match reports.next() {
+                    Some(report) => {
+                        buffer[..report.len()].copy_from_slice(&report);
+                        Ok(report.len())
+                    }
+                    None => Ok(0),
+                }
+            },
+            initial_timeout,
+            &button_seen,
+            false,
+        )
+        .unwrap();
+
+        assert!(result);
+        assert_eq!(timeouts, [initial_timeout, Duration::ZERO, Duration::ZERO]);
+    }
+
+    #[test]
+    fn drain_returns_false_when_only_non_button_reports_arrive() {
+        let button_seen = Cell::new(false);
+        let mut reports = [other_report(), other_report()].into_iter();
+
+        let result = drain_button_events(
+            |_timeout, buffer| match reports.next() {
+                Some(report) => {
+                    buffer[..report.len()].copy_from_slice(&report);
+                    Ok(report.len())
+                }
+                None => Ok(0),
+            },
+            Duration::from_millis(50),
+            &button_seen,
+            false,
+        )
+        .unwrap();
+
+        assert!(!result);
+    }
+
+    #[test]
+    fn drain_returns_true_and_clears_preexisting_button_seen_flag() {
+        let button_seen = Cell::new(true);
+
+        let result = drain_button_events(
+            |_timeout, _buffer| Ok(0),
+            Duration::from_millis(50),
+            &button_seen,
+            false,
+        )
+        .unwrap();
+
+        assert!(result);
+        assert!(!button_seen.get());
+    }
+
+    #[test]
+    fn drain_propagates_error_from_subsequent_read() {
+        let button_seen = Cell::new(false);
+        let mut call = 0;
+
+        let error = drain_button_events(
+            |_timeout, buffer| {
+                call += 1;
+                if call == 1 {
+                    let report = button_report();
+                    buffer[..report.len()].copy_from_slice(&report);
+                    Ok(report.len())
+                } else {
+                    Err(Error::Timeout)
+                }
+            },
+            Duration::from_millis(50),
+            &button_seen,
+            false,
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, Error::Timeout));
+        assert_eq!(call, 2);
+    }
+
+    #[test]
+    fn drain_caps_continuous_reports_at_64_reads() {
+        let button_seen = Cell::new(false);
+        let mut calls = 0;
+
+        let result = drain_button_events(
+            |_timeout, buffer| {
+                calls += 1;
+                let report = other_report();
+                buffer[..report.len()].copy_from_slice(&report);
+                Ok(report.len())
+            },
+            Duration::from_millis(50),
+            &button_seen,
+            false,
+        )
+        .unwrap();
+
+        assert!(!result);
+        assert_eq!(calls, 64);
     }
 }

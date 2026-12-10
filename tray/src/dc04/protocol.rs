@@ -62,11 +62,14 @@ pub(super) fn response_byte(input: &[u8], command: u8) -> Option<u8> {
     (payload[7] == 1).then_some(payload[8])
 }
 
+pub(super) fn is_button_event(input: &[u8]) -> bool {
+    input.len() == 32 && input[4..6] == [0xfe, 0x01]
+}
+
 pub(super) fn matching_response(input: &[u8], command: u8) -> Option<&[u8; 32]> {
     // The Windows HIDAPI backend strips the leading zero from unnumbered input.
     let payload: &[u8; 32] = input.try_into().ok()?;
-    let is_button_event = payload[4..6] == [0xfe, 0x01];
-    (!is_button_event && payload[6] == command).then_some(payload)
+    (!is_button_event(payload) && payload[6] == command).then_some(payload)
 }
 
 pub(super) fn volume_step(attenuation: u8) -> u8 {
@@ -319,6 +322,33 @@ mod tests {
 
         input[4..6].copy_from_slice(&[0xfe, 0x01]);
         assert!(matching_response(&input, LEFT_VOLUME_STORE).is_none());
+    }
+
+    #[test]
+    fn identifies_button_event_reports_by_length_and_marker() {
+        let mut button = [0; 32];
+        button[4..6].copy_from_slice(&[0xfe, 0x01]);
+        assert!(is_button_event(&button));
+
+        let mut short = [0; 31];
+        short[4..6].copy_from_slice(&[0xfe, 0x01]);
+        assert!(!is_button_event(&short));
+
+        let mut long = [0; 33];
+        long[4..6].copy_from_slice(&[0xfe, 0x01]);
+        assert!(!is_button_event(&long));
+
+        let mut wrong_second = [0; 32];
+        wrong_second[4..6].copy_from_slice(&[0xfe, 0x00]);
+        assert!(!is_button_event(&wrong_second));
+
+        let mut wrong_first = [0; 32];
+        wrong_first[4..6].copy_from_slice(&[0x00, 0x01]);
+        assert!(!is_button_event(&wrong_first));
+
+        let mut volume_reply = [0; 32];
+        volume_reply[6..10].copy_from_slice(&[0x41, 0x01, 0x5c, 0x5c]);
+        assert!(!is_button_event(&volume_reply));
     }
 
     #[test]
