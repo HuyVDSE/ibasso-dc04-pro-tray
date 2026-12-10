@@ -242,6 +242,11 @@ fn notice_text(notice: Notice<'_>) -> Option<String> {
         Notice::Outcome(NudgeOutcome::Confirmed(step)) => {
             Some(format!("DC04 Pro \u{00B7} {step}/{MAX_TARGET}"))
         }
+        Notice::Outcome(NudgeOutcome::Button(0)) => Some("DC04 Pro \u{00B7} Muted".into()),
+        Notice::Outcome(NudgeOutcome::Button(100)) => Some("DC04 Pro \u{00B7} Max".into()),
+        Notice::Outcome(NudgeOutcome::Button(step)) => {
+            Some(format!("DC04 Pro \u{00B7} {step}/{MAX_TARGET}"))
+        }
         Notice::Outcome(NudgeOutcome::Locked) => {
             Some("DC04 Pro \u{00B7} Volume locked: balance unknown".into())
         }
@@ -262,7 +267,7 @@ fn notice_text(notice: Notice<'_>) -> Option<String> {
 
 fn notice_ink(notice: Notice<'_>) -> Ink {
     match notice {
-        Notice::Outcome(NudgeOutcome::Confirmed(_)) => Ink::Text,
+        Notice::Outcome(NudgeOutcome::Confirmed(_) | NudgeOutcome::Button(_)) => Ink::Text,
         Notice::Outcome(NudgeOutcome::Locked | NudgeOutcome::Failed(_)) => Ink::Warning,
         Notice::Rejected(Status::Multiple | Status::Unavailable | Status::Sync) => Ink::Warning,
         Notice::Rejected(Status::Offline | Status::Reading | Status::Read(_)) => Ink::Secondary,
@@ -396,6 +401,28 @@ mod tests {
             notice_text(Notice::Outcome(&NudgeOutcome::Confirmed(99))).as_deref(),
             Some("DC04 Pro \u{00B7} 99/99")
         );
+        assert_eq!(
+            notice_text(Notice::Outcome(&NudgeOutcome::Button(0))).as_deref(),
+            Some("DC04 Pro \u{00B7} Muted")
+        );
+        assert_eq!(
+            notice_text(Notice::Outcome(&NudgeOutcome::Button(24))).as_deref(),
+            Some("DC04 Pro \u{00B7} 24/99")
+        );
+        assert_eq!(
+            notice_text(Notice::Outcome(&NudgeOutcome::Button(99))).as_deref(),
+            Some("DC04 Pro \u{00B7} 99/99")
+        );
+        assert_eq!(
+            notice_text(Notice::Outcome(&NudgeOutcome::Button(100))).as_deref(),
+            Some("DC04 Pro \u{00B7} Max")
+        );
+        for step in [0, 24, 99, 100] {
+            assert_eq!(
+                notice_ink(Notice::Outcome(&NudgeOutcome::Button(step))),
+                Ink::Text
+            );
+        }
         assert_eq!(
             notice_text(Notice::Outcome(&NudgeOutcome::Locked)).as_deref(),
             Some("DC04 Pro \u{00B7} Volume locked: balance unknown")
