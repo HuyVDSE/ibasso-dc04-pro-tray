@@ -1,4 +1,4 @@
-use super::{App, TRAY, point, show_error, startup, wide};
+use super::{App, TRAY, hotkeys, point, show_error, startup, wide};
 use crate::worker::{Snapshot, Status};
 use std::{cell::Cell, mem::size_of};
 use windows::{
@@ -21,6 +21,8 @@ const STARTUP: usize = 3;
 const REMOVE_OLD_STARTUP: usize = 4;
 const HID_ERROR: usize = 5;
 const DAC_SETTINGS: usize = 6;
+const VOLUME_HOTKEYS: usize = 7;
+const CHANGE_HOTKEYS: usize = 8;
 
 pub struct Tray {
     hwnd: HWND,
@@ -181,6 +183,48 @@ impl Tray {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(menu, MF_STRING, DAC_SETTINGS, w!("DAC Settings"));
             let _ = AppendMenuW(menu, MF_STRING, RESCAN, w!("Rescan DAC"));
+            let hotkey_state = app.hotkeys.state();
+            let hotkey_label = wide(&format!(
+                "Volume Hotkeys ({} / {})",
+                hotkey_state.config.up, hotkey_state.config.down
+            ));
+            let hotkey_flag = if hotkey_state.config.enabled {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING | hotkey_flag,
+                VOLUME_HOTKEYS,
+                PCWSTR(hotkey_label.as_ptr()),
+            );
+            if hotkey_state.config.enabled {
+                for (key, status) in [
+                    (hotkey_state.config.up, &hotkey_state.up),
+                    (hotkey_state.config.down, &hotkey_state.down),
+                ] {
+                    let note = match status {
+                        Some(hotkeys::Registration::InUse) => {
+                            Some(format!("{key} is used by another app"))
+                        }
+                        Some(hotkeys::Registration::Failed(_)) => {
+                            Some(format!("{key} could not be registered"))
+                        }
+                        _ => None,
+                    };
+                    if let Some(note) = note {
+                        let text = wide(&note);
+                        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(text.as_ptr()));
+                    }
+                }
+            }
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CHANGE_HOTKEYS,
+                w!("Change Hotkeys\u{2026}"),
+            );
             if hid_error.is_some() {
                 let _ = AppendMenuW(menu, MF_STRING, HID_ERROR, w!("DAC Error Details"));
             }
@@ -218,12 +262,36 @@ impl Tray {
             .0 as usize;
             let _ = DestroyMenu(menu);
             let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-            if selected != DAC_SETTINGS {
+            if !matches!(selected, DAC_SETTINGS | CHANGE_HOTKEYS) {
                 let _ = Shell_NotifyIconW(NIM_SETFOCUS, &self.data());
             }
             match selected {
                 DAC_SETTINGS => app.show(anchor),
                 RESCAN => app.rescan(),
+                CHANGE_HOTKEYS => app.open_hotkey_dialog(),
+                VOLUME_HOTKEYS => {
+                    let enable = !hotkey_state.config.enabled;
+                    if let Err(error) = app.hotkeys.set_enabled(enable) {
+                        show_error(&format!("Could not update the hotkey setting.\n{error}"));
+                    } else if enable {
+                        let state = app.hotkeys.state();
+                        let conflicts: Vec<String> = [
+                            (state.config.up, &state.up),
+                            (state.config.down, &state.down),
+                        ]
+                        .into_iter()
+                        .filter_map(|(key, status)| match status {
+                            Some(hotkeys::Registration::InUse) => {
+                                Some(format!("{key} is already used by another app."))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                        if !conflicts.is_empty() {
+                            show_error(&conflicts.join("\n"));
+                        }
+                    }
+                }
                 HID_ERROR => {
                     if let Some(error) = hid_error {
                         let body = wide(&error);

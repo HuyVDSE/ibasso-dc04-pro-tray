@@ -1,8 +1,12 @@
+mod hotkey_dialog;
+mod hotkeys;
+mod osd;
 mod popup;
 mod startup;
 mod tray;
 
 use crate::worker::Worker;
+use osd::Osd;
 use popup::Popup;
 use std::{cell::RefCell, mem::size_of, rc::Rc};
 use windows::{
@@ -28,7 +32,10 @@ thread_local! {
 struct App {
     worker: Worker,
     popup: Popup,
+    osd: Osd,
     icon: tray::Tray,
+    hotkeys: hotkeys::Hotkeys,
+    hotkey_dialog: hotkey_dialog::HotkeyDialog,
     taskbar_created: u32,
     notification: HDEVNOTIFY,
 }
@@ -58,7 +65,7 @@ pub fn run() -> windows::core::Result<()> {
         }
         InitCommonControlsEx(&INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_BAR_CLASSES,
+            dwICC: ICC_BAR_CLASSES | ICC_HOTKEY_CLASS,
         })
         .ok()?;
 
@@ -88,6 +95,8 @@ pub fn run() -> windows::core::Result<()> {
             None,
         )?;
         let popup = Popup::new(hwnd, module)?;
+        let osd = Osd::new(module)?;
+        let hotkey_dialog = hotkey_dialog::HotkeyDialog::new(module)?;
         let icon = tray::Tray::new(hwnd, module)?;
         let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
         if taskbar_created == 0 {
@@ -110,14 +119,19 @@ pub fn run() -> windows::core::Result<()> {
             let _ = PostMessageW(Some(HWND(address as _)), SNAPSHOT, WPARAM(0), LPARAM(0));
         })
         .map_err(|error| windows::core::Error::new(E_FAIL, error.to_string()))?;
+        let hotkeys = hotkeys::Hotkeys::new(hwnd);
         let app = Rc::new(App {
             worker,
             popup,
+            osd,
             icon,
+            hotkeys,
+            hotkey_dialog,
             taskbar_created,
             notification,
         });
         APP.with(|slot| slot.replace(Some(app.clone())));
+        app.hotkeys.apply();
         app.render();
         app.ensure_tray(hwnd);
 
@@ -127,6 +141,7 @@ pub fn run() -> windows::core::Result<()> {
                 -1 => break Err(windows::core::Error::from_thread()),
                 0 => break Ok(()),
                 _ if app.popup.handle_message(&app, &message) => {}
+                _ if app.hotkey_dialog.handle_message(&message) => {}
                 _ => {
                     let _ = TranslateMessage(&message);
                     DispatchMessageW(&message);
@@ -159,6 +174,7 @@ impl App {
         self.popup.render(view.volume);
         self.popup.render_settings(view.settings);
         self.icon.update(view.volume);
+        self.osd.sync(view.nudge.as_ref());
     }
 
     fn hide(&self) {
@@ -175,6 +191,10 @@ impl App {
     fn rescan(&self) {
         self.worker.rescan();
         self.render();
+    }
+
+    fn open_hotkey_dialog(&self) {
+        self.hotkey_dialog.open(self);
     }
 }
 
@@ -248,6 +268,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             | WM_SYSCOLORCHANGE
             | WM_DWMCOLORIZATIONCOLORCHANGED => {
                 app.popup.theme_changed();
+                app.osd.theme_changed();
                 return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
             }
             WM_NOTIFY => {
@@ -257,10 +278,26 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
             }
             WM_DPICHANGED => app.popup.dpi_changed(wp.0 as u16 as u32, lp),
+            WM_HOTKEY => {
+                let delta = match wp.0 as i32 {
+                    hotkeys::ID_VOLUME_UP => 1,
+                    hotkeys::ID_VOLUME_DOWN => -1,
+                    _ => 0,
+                };
+                if delta != 0 {
+                    let view = app.worker.view();
+                    if !app.worker.nudge(view.volume.epoch, delta) {
+                        app.osd.show_rejected(view.volume.status);
+                    }
+                    app.render();
+                }
+            }
             WM_CLOSE => unsafe {
                 let _ = DestroyWindow(hwnd);
             },
             WM_DESTROY => {
+                app.hotkey_dialog.close();
+                app.hotkeys.unregister();
                 app.icon.remove();
                 unsafe {
                     PostQuitMessage(0);

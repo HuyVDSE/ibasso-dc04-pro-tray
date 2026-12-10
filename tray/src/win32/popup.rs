@@ -1,5 +1,5 @@
-mod paint;
-mod theme;
+pub(super) mod paint;
+pub(super) mod theme;
 
 use super::{App, app, point, wide};
 use crate::worker::{SettingsSnapshot, Snapshot, Status};
