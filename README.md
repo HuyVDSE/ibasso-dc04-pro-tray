@@ -1,6 +1,6 @@
 # iBasso DC04 Pro Tray
 
-A portable Windows system tray app for the **iBasso DC04 Pro** USB DAC. It reads and adjusts hardware volume (**1–99**) and sends Low, Mid, or High gain settings over USB HID.
+A portable Windows system tray app for the **iBasso DC04 Pro** USB DAC. It reads and adjusts hardware volume (**1–99**) and sends gain, output mode, and digital filter settings over USB HID.
 
 Tested on **Windows 11 x64** with a **DC04 Pro running FPGA version 1.58**. See the [hardware and portable build test results](research/dc04pro-milestone-4.md).
 
@@ -9,7 +9,8 @@ Tested on **Windows 11 x64** with a **DC04 Pro running FPGA version 1.58**. See 
 1. Connect the DC04 Pro over USB and run `dc04-tray.exe` without administrator privileges.
 2. Left-click the headphones icon in the system tray to view or adjust the volume. If the icon is hidden, click the **^** arrow to show hidden icons.
 3. Choose **Low**, **Mid**, or **High** under **Gain Level**, directly below the volume slider. The **DAC Settings** entry in the right-click menu opens the same popup. **Last sent**, next to **Gain Level**, shows the most recent choice that received both HID replies. The app cannot read the current gain from the DAC. See the [gain validation log](research/dc04pro-v0.2.0-gain-validation.md).
-4. Select **Start with Windows** from the menu to launch the app automatically when you sign in.
+4. Choose **Normal** or **Boost** under **Output Mode**, and **Fast**, **Slow**, **LD Fast**, **LD Slow**, or **NOS** under **Digital Filter**. Like gain, these show **Last sent** after both HID replies, because the DAC does not report them back.
+5. Select **Start with Windows** from the menu to launch the app automatically when you sign in.
 
 If you move the executable after enabling startup, run it from its new location and select **Start with Windows (update path)**. If the DAC fails to connect, **DAC Error Details** shows the most recent error.
 

@@ -1,12 +1,12 @@
 # Roadmap iBasso DC04 Pro Tray
 
-Bản đã phát hành mới nhất là v0.2.1. App có popup chỉnh volume phần cứng từ 1–99, tự nhận lại DAC khi cắm lại, tùy chọn chạy cùng Windows và chọn Gain Level ngay trong popup. Mỗi mốc tính năng mới tăng số giữa và bắt đầu ở v0.x.0. Các bản v0.x.y với y ≥ 1 dành cho sửa lỗi hoặc cải tiến nhỏ của mốc đó. Thứ tự ưu tiên là các cài đặt DAC dùng chung cách ghi với gain, sau đó tới phím tắt dùng hằng ngày, rồi mới tới những điều khiển cần đường ghi mới.
+Bản đã phát hành mới nhất là v0.3.0. App có popup chỉnh volume phần cứng từ 1–99, tự nhận lại DAC khi cắm lại, tùy chọn chạy cùng Windows và chọn Gain Level, Output Mode, Digital Filter ngay trong popup. Mỗi mốc tính năng mới tăng số giữa và bắt đầu ở v0.x.0. Các bản v0.x.y với y ≥ 1 dành cho sửa lỗi hoặc cải tiến nhỏ của mốc đó. Thứ tự ưu tiên là các cài đặt DAC dùng chung cách ghi với gain, sau đó tới phím tắt dùng hằng ngày, rồi mới tới những điều khiển cần đường ghi mới.
 
 | Mốc | Người dùng làm được gì? | Điều kiện để phát hành | Trạng thái |
 | --- | --- | --- | --- |
 | v0.2.0–v0.2.1 | Chọn Gain Level Low, Mid, High trong popup | Hai phản hồi HID khớp cho mỗi mức, volume không đổi | Đã phát hành |
-| v0.2.2 | Popup vẽ bằng Direct2D/DirectWrite, theo theme và màu accent Windows, hỗ trợ tương phản cao | Không thay đổi hành vi volume và gain, kiểm tra DPI 100% và 150% | Đang làm, có thể gộp vào v0.3.0 |
-| v0.3.0 | Chọn Output Mode và Digital Filter trong popup | Mỗi lựa chọn có đủ phản hồi HID, volume trước/sau giống nhau | Làm tiếp theo |
+| v0.2.2 | Popup vẽ bằng Direct2D/DirectWrite, theo theme và màu accent Windows, hỗ trợ tương phản cao | Không thay đổi hành vi volume và gain, kiểm tra DPI 100% và 150% | Đã gộp vào v0.3.0 |
+| v0.3.0 | Chọn Output Mode và Digital Filter trong popup | Mỗi lựa chọn có đủ phản hồi HID, volume trước/sau giống nhau | Đã phát hành |
 | v0.4.0 | Chỉnh volume bằng phím tắt và thấy mức DAC vừa xác nhận | Phím tắt và lớp hiển thị hoạt động khi popup đóng, kể cả sau khi cắm lại DAC | Dự kiến |
 | v0.5.0 | Chỉnh Channel Balance và vẫn chỉnh được volume khi balance lệch | Mọi đường ghi volume giữ đúng balance, đọc lại khớp cả hai kênh | Dự kiến |
 | v0.6.0 | Bật/tắt Eco Mode | Đường ghi mới được kiểm chứng trên DAC thật | Dự kiến |
