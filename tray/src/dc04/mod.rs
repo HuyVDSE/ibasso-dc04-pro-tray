@@ -65,10 +65,26 @@ impl fmt::Display for DigitalFilter {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EcoMode {
+    Off,
+    On,
+}
+
+impl fmt::Display for EcoMode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Off => "off",
+            Self::On => "on",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingKind {
     Gain,
     OutputMode,
     Filter,
+    EcoMode,
 }
 
 impl SettingKind {
@@ -77,6 +93,7 @@ impl SettingKind {
             Self::Gain => "Gain",
             Self::OutputMode => "Output mode",
             Self::Filter => "Digital filter",
+            Self::EcoMode => "Eco mode",
         }
     }
 }
@@ -86,6 +103,7 @@ pub enum DacSetting {
     Gain(GainLevel),
     OutputMode(OutputMode),
     Filter(DigitalFilter),
+    EcoMode(EcoMode),
 }
 
 impl DacSetting {
@@ -94,6 +112,7 @@ impl DacSetting {
             Self::Gain(_) => SettingKind::Gain,
             Self::OutputMode(_) => SettingKind::OutputMode,
             Self::Filter(_) => SettingKind::Filter,
+            Self::EcoMode(_) => SettingKind::EcoMode,
         }
     }
 
@@ -106,6 +125,7 @@ impl DacSetting {
             Self::Gain(level) => level.to_string(),
             Self::OutputMode(mode) => mode.to_string(),
             Self::Filter(filter) => filter.to_string(),
+            Self::EcoMode(mode) => mode.to_string(),
         }
     }
 }
@@ -877,6 +897,121 @@ mod tests {
                 command: 0x12,
                 address: 0x62,
                 previous_reply: Some((0x11, 0x60)),
+                source,
+            } if matches!(*source, Error::SessionEnded)
+        ));
+    }
+
+    #[test]
+    fn eco_mode_succeeds_after_both_replies() {
+        let mut sent = Vec::new();
+        let mut replies = Vec::new();
+        send_setting(
+            |report| {
+                sent.push(report[1]);
+                Ok(())
+            },
+            DacSetting::EcoMode(EcoMode::On),
+            || true,
+            |command, address| replies.push((command, address)),
+        )
+        .unwrap();
+
+        assert_eq!(sent, [0x19, 0x20]);
+        assert_eq!(replies, [(0x19, 0x2c), (0x20, 0xa2)]);
+    }
+
+    #[test]
+    fn eco_mode_timeout_on_first_report_skips_second_report() {
+        let mut sent = Vec::new();
+        let error = send_setting(
+            |report| {
+                sent.push(report[1]);
+                Err(Error::Timeout)
+            },
+            DacSetting::EcoMode(EcoMode::On),
+            || true,
+            |_, _| panic!("unexpected reply"),
+        )
+        .unwrap_err();
+
+        assert_eq!(sent, [0x19]);
+        let message = error.to_string();
+        assert!(message.starts_with("Eco mode outcome unknown"));
+        assert!(message.contains("Second report was skipped."));
+        assert!(matches!(
+            error,
+            Error::SettingWriteUnknown {
+                setting: DacSetting::EcoMode(EcoMode::On),
+                command: 0x19,
+                address: 0x2c,
+                previous_reply: None,
+                source,
+            } if matches!(*source, Error::Timeout)
+        ));
+    }
+
+    #[test]
+    fn eco_mode_timeout_on_second_report_preserves_first_reply() {
+        let mut sent = Vec::new();
+        let mut replies = Vec::new();
+        let error = send_setting(
+            |report| {
+                sent.push(report[1]);
+                match report[1] {
+                    0x19 => Ok(()),
+                    0x20 => Err(Error::Timeout),
+                    _ => panic!("unexpected eco mode command"),
+                }
+            },
+            DacSetting::EcoMode(EcoMode::On),
+            || true,
+            |command, address| replies.push((command, address)),
+        )
+        .unwrap_err();
+
+        assert_eq!(sent, [0x19, 0x20]);
+        assert_eq!(replies, [(0x19, 0x2c)]);
+        let message = error.to_string();
+        assert!(message.starts_with("Eco mode outcome unknown"));
+        assert!(
+            message.contains("First report (command 0x19, DAC 0x2C) received a matching reply")
+        );
+        assert!(matches!(
+            error,
+            Error::SettingWriteUnknown {
+                setting: DacSetting::EcoMode(EcoMode::On),
+                command: 0x20,
+                address: 0xa2,
+                previous_reply: Some((0x19, 0x2c)),
+                source,
+            } if matches!(*source, Error::Timeout)
+        ));
+    }
+
+    #[test]
+    fn eco_mode_stops_if_session_ends_after_first_reply() {
+        let active = std::cell::Cell::new(true);
+        let mut sent = Vec::new();
+        let error = send_setting(
+            |report| {
+                sent.push(report[1]);
+                Ok(())
+            },
+            DacSetting::EcoMode(EcoMode::Off),
+            || active.get(),
+            |_, _| active.set(false),
+        )
+        .unwrap_err();
+
+        assert_eq!(sent, [0x19]);
+        assert!(matches!(
+            error,
+            Error::SettingWriteUnknown {
+                setting: DacSetting::EcoMode(EcoMode::Off),
+                command: 0x20,
+                address: 0xa2,
+                previous_reply: Some((0x19, 0x2c)),
                 source,
             } if matches!(*source, Error::SessionEnded)
         ));

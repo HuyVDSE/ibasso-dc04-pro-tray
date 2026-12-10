@@ -1,6 +1,7 @@
 use hidapi::HidApi;
 use ibasso_dc04_pro::dc04::{
-    self, Balance, DacSetting, Device, DigitalFilter, GainLevel, OutputMode, VolumeDownEvent,
+    self, Balance, DacSetting, Device, DigitalFilter, EcoMode, GainLevel, OutputMode,
+    VolumeDownEvent,
 };
 use std::{
     env,
@@ -10,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const USAGE: &str = "Usage: dc04-cli <list | get [--raw] | fpga | volume-down [--unplug-test] | volume-set <1..99> [--balance <c|L1..L10|R1..R10>] | set-balance <c|L1..L10|R1..R10> | set-gain <low|mid|high> | set-output <normal|boost> | set-filter <fast|slow|ld-fast|ld-slow|nos> | bench-edge <0|1|100> | --version>\nPrefix get, fpga, volume-set, set-balance, set-gain, set-output, or set-filter with --trace to log HID reports to stderr.\nbench-edge is for hardware tests only. Stop playback and unplug headphones first.";
+const USAGE: &str = "Usage: dc04-cli <list | get [--raw] | fpga | volume-down [--unplug-test] | volume-set <1..99> [--balance <c|L1..L10|R1..R10>] | set-balance <c|L1..L10|R1..R10> | set-gain <low|mid|high> | set-output <normal|boost> | set-filter <fast|slow|ld-fast|ld-slow|nos> | set-eco <off|on> | bench-edge <0|1|100> | --version>\nPrefix get, fpga, volume-set, set-balance, set-gain, set-output, set-filter, or set-eco with --trace to log HID reports to stderr.\nbench-edge is for hardware tests only. Stop playback and unplug headphones first.";
 
 enum Command {
     List,
@@ -189,6 +190,8 @@ fn main() -> ExitCode {
             Command::SetSetting(DacSetting::Filter(DigitalFilter::LowLatencySlow))
         }
         ["set-filter", "nos"] => Command::SetSetting(DacSetting::Filter(DigitalFilter::Nos)),
+        ["set-eco", "off"] => Command::SetSetting(DacSetting::EcoMode(EcoMode::Off)),
+        ["set-eco", "on"] => Command::SetSetting(DacSetting::EcoMode(EcoMode::On)),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
