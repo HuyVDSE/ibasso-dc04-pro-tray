@@ -1,6 +1,7 @@
 use super::{App, TRAY, hotkeys, point, show_error, startup, wide};
-use crate::worker::{Snapshot, Status};
-use std::{cell::Cell, mem::size_of};
+use crate::worker::{BalanceState, Snapshot, Status};
+use ibasso_dc04_pro::dc04::Balance;
+use std::{cell::Cell, fmt::Write, mem::size_of};
 use windows::{
     Win32::{
         Foundation::*,
@@ -28,7 +29,7 @@ pub struct Tray {
     hwnd: HWND,
     icon: HICON,
     added: Cell<bool>,
-    tooltip: Cell<Status>,
+    tooltip: Cell<Snapshot>,
 }
 
 impl Tray {
@@ -39,7 +40,13 @@ impl Tray {
             hwnd,
             icon: unsafe { LoadIconMetric(Some(module), resource, LIM_SMALL)? },
             added: Cell::new(false),
-            tooltip: Cell::new(Status::Reading),
+            tooltip: Cell::new(Snapshot {
+                epoch: 0,
+                status: Status::Reading,
+                requested: None,
+                balance: BalanceState::Unknown,
+                requested_balance: None,
+            }),
         })
     }
 
@@ -53,27 +60,7 @@ impl Tray {
     }
 
     fn tip(&self, data: &mut NOTIFYICONDATAW) {
-        let tip = match self.tooltip.get() {
-            Status::Read(reading) => format!(
-                "iBasso DC04 Pro · {}/100{}",
-                reading.step(),
-                if reading.adjustable() {
-                    ""
-                } else {
-                    " · Volume locked"
-                }
-            ),
-            status => format!(
-                "iBasso DC04 Pro · {}",
-                match status {
-                    Status::Offline => "DAC disconnected",
-                    Status::Multiple => "Connect only one DAC",
-                    Status::Unavailable => "Unable to read DAC",
-                    Status::Sync => "Sync needed",
-                    _ => "Reading…",
-                }
-            ),
-        };
+        let tip = tooltip_text(self.tooltip.get());
         for (slot, value) in data.szTip.iter_mut().zip(tip.encode_utf16()) {
             *slot = value;
         }
@@ -109,8 +96,10 @@ impl Tray {
     }
 
     pub fn update(&self, snapshot: Snapshot) {
-        let next = snapshot.status;
-        if self.tooltip.replace(next) != next && self.added.get() {
+        let previous = self.tooltip.replace(snapshot);
+        if (previous.status, previous.balance) != (snapshot.status, snapshot.balance)
+            && self.added.get()
+        {
             let mut data = self.data();
             data.uFlags = NIF_TIP | NIF_SHOWTIP;
             self.tip(&mut data);
@@ -332,5 +321,88 @@ impl Drop for Tray {
         unsafe {
             let _ = DestroyIcon(self.icon);
         }
+    }
+}
+
+fn tooltip_text(snapshot: Snapshot) -> String {
+    match snapshot.status {
+        Status::Read(reading) => {
+            let mut tip = format!("iBasso DC04 Pro · {}/100", reading.step());
+            if let BalanceState::Known(balance) = snapshot.balance
+                && balance != Balance::CENTER
+            {
+                let _ = write!(tip, " · {balance}");
+            }
+            if !snapshot.adjustable() {
+                tip.push_str(" · Volume locked");
+            }
+            tip
+        }
+        status => format!(
+            "iBasso DC04 Pro · {}",
+            match status {
+                Status::Offline => "DAC disconnected",
+                Status::Multiple => "Connect only one DAC",
+                Status::Unavailable => "Unable to read DAC",
+                Status::Sync => "Sync needed",
+                _ => "Reading…",
+            }
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ibasso_dc04_pro::dc04::VolumeReading;
+
+    fn snapshot(status: Status, balance: BalanceState) -> Snapshot {
+        Snapshot {
+            epoch: 1,
+            status,
+            requested: None,
+            balance,
+            requested_balance: None,
+        }
+    }
+
+    #[test]
+    fn tooltip_text_formats_centered_balanced_locked_and_offline() {
+        let centered = snapshot(
+            Status::Read(VolumeReading::for_levels(30, Balance::CENTER)),
+            BalanceState::Known(Balance::CENTER),
+        );
+        assert_eq!(tooltip_text(centered), "iBasso DC04 Pro · 30/100");
+
+        let l3 = Balance::new(-3).unwrap();
+        let balanced = snapshot(
+            Status::Read(VolumeReading::for_levels(30, l3)),
+            BalanceState::Known(l3),
+        );
+        assert_eq!(tooltip_text(balanced), "iBasso DC04 Pro · 30/100 · L3");
+
+        let locked_unknown = snapshot(
+            Status::Read(VolumeReading {
+                reg_10: 0x00,
+                reg_11: 0x05,
+            }),
+            BalanceState::Unknown,
+        );
+        assert_eq!(
+            tooltip_text(locked_unknown),
+            "iBasso DC04 Pro · 95/100 · Volume locked"
+        );
+
+        let locked_edge = snapshot(
+            Status::Read(VolumeReading::for_levels(100, l3)),
+            BalanceState::Known(l3),
+        );
+        assert_eq!(
+            tooltip_text(locked_edge),
+            "iBasso DC04 Pro · 100/100 · L3 · Volume locked"
+        );
+
+        let offline = snapshot(Status::Offline, BalanceState::Unknown);
+        assert_eq!(tooltip_text(offline), "iBasso DC04 Pro · DAC disconnected");
     }
 }

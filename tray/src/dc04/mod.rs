@@ -2,7 +2,7 @@ mod hid;
 mod protocol;
 
 use hidapi::{HidApi, HidDevice, HidError};
-use std::{error::Error as StdError, fmt};
+use std::{error::Error as StdError, fmt, str::FromStr};
 
 pub use hid::collections;
 
@@ -110,6 +110,62 @@ impl DacSetting {
     }
 }
 
+/// Channel balance in iBasso web units. Negative: left louder (web "L1".."L10").
+/// Positive: right louder ("R1".."R10"). Zero: centered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Balance(i8);
+
+impl Balance {
+    pub const CENTER: Self = Self(0);
+    pub const MAX_OFFSET: i8 = 10;
+
+    pub fn new(offset: i8) -> Option<Self> {
+        (-Self::MAX_OFFSET..=Self::MAX_OFFSET)
+            .contains(&offset)
+            .then_some(Self(offset))
+    }
+
+    pub fn offset(self) -> i8 {
+        self.0
+    }
+}
+
+impl fmt::Display for Balance {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0 == 0 {
+            formatter.write_str("Center")
+        } else if self.0 < 0 {
+            write!(formatter, "L{}", self.0.unsigned_abs())
+        } else {
+            write!(formatter, "R{}", self.0)
+        }
+    }
+}
+
+impl FromStr for Balance {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value.eq_ignore_ascii_case("c") || value.eq_ignore_ascii_case("center") || value == "0" {
+            return Ok(Self::CENTER);
+        }
+        let (sign, rest) = match value.as_bytes().first() {
+            Some(b'l' | b'L') => (-1i8, &value[1..]),
+            Some(b'r' | b'R') => (1i8, &value[1..]),
+            _ => return Err(()),
+        };
+        if rest.is_empty() || rest.starts_with('0') || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(());
+        }
+        let amount = rest.parse::<i8>().map_err(|_| ())?;
+        if (1..=Self::MAX_OFFSET).contains(&amount) {
+            Ok(Self(sign * amount))
+        } else {
+            Err(())
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VolumeReading {
     pub reg_10: u8,
@@ -117,9 +173,42 @@ pub struct VolumeReading {
 }
 
 impl VolumeReading {
+    pub fn for_levels(step: u8, balance: Balance) -> Self {
+        let [reg_10, reg_11] = protocol::channel_codes(step, balance);
+        Self { reg_10, reg_11 }
+    }
+
     pub fn step(self) -> u8 {
         // Balance reduces the code on one channel and leaves the base code on the other.
         protocol::volume_step(self.reg_10.max(self.reg_11))
+    }
+
+    pub fn balance(self) -> Option<Balance> {
+        let high = self.reg_10.max(self.reg_11);
+        let low = self.reg_10.min(self.reg_11);
+        let diff = high - low;
+        if high == 0 || diff > Balance::MAX_OFFSET as u8 {
+            return None;
+        }
+        if low == 0 && high != Balance::MAX_OFFSET as u8 {
+            return None;
+        }
+        if diff == 0 {
+            return Some(Balance::CENTER);
+        }
+        let offset = diff as i8;
+        if self.reg_10 < self.reg_11 {
+            Balance::new(-offset)
+        } else {
+            Balance::new(offset)
+        }
+    }
+
+    pub fn balance_with_hint(self, hint: Option<Balance>) -> Option<Balance> {
+        self.balance().or_else(|| {
+            let hint = hint?;
+            (Self::for_levels(self.step(), hint) == self).then_some(hint)
+        })
     }
 
     pub fn centered(self) -> bool {
@@ -137,12 +226,15 @@ pub const MAX_TARGET: u8 = 99;
 
 impl fmt::Display for VolumeReading {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "step={} balance=", self.step())?;
+        match self.balance() {
+            Some(balance) => write!(formatter, "{balance}")?,
+            None => formatter.write_str("unknown")?,
+        }
         write!(
             formatter,
-            "step={} reg_0x10=0x{:02X} reg_0x11=0x{:02X}",
-            self.step(),
-            self.reg_10,
-            self.reg_11
+            " reg_0x10=0x{:02X} reg_0x11=0x{:02X}",
+            self.reg_10, self.reg_11
         )
     }
 }
@@ -158,7 +250,6 @@ pub enum VolumeDownEvent {
 #[derive(Clone, Copy)]
 enum Target {
     Down,
-    Step(u8),
     BenchEdge(u8),
 }
 
@@ -231,13 +322,43 @@ impl Device {
     }
 
     /// Check both registers before writing, then verify both codes after writing.
+    /// Keeps the current balance inferred from the fresh reading.
     /// The session owner can cancel between output reports.
     pub fn set_volume(
         &self,
         target: u8,
         active: impl Fn() -> bool,
     ) -> Result<VolumeReading, Error> {
-        self.change(Target::Step(target), active)
+        self.write_levels_with(|before| plan_volume_step(before, target), active)
+    }
+
+    /// Write an explicit step and balance if `guard` accepts the fresh reading.
+    pub fn set_levels(
+        &self,
+        step: u8,
+        balance: Balance,
+        guard: impl FnOnce(VolumeReading) -> bool,
+        active: impl Fn() -> bool,
+    ) -> Result<VolumeReading, Error> {
+        self.write_levels_with(
+            |before| {
+                if guard(before) {
+                    Ok((step, balance))
+                } else {
+                    Err(Error::StateChanged(before))
+                }
+            },
+            active,
+        )
+    }
+
+    /// Change channel balance at the current step inferred from the fresh reading.
+    pub fn set_balance(
+        &self,
+        balance: Balance,
+        active: impl Fn() -> bool,
+    ) -> Result<VolumeReading, Error> {
+        self.write_levels_with(|before| Ok((before.step(), balance)), active)
     }
 
     /// Send both DAC setting reports in order. Progress receives the command and DAC
@@ -267,6 +388,26 @@ impl Device {
     /// Only leave 0 after a fresh FF/FF reading. Never write from 00/00.
     pub fn bench_edge(&self, target: u8) -> Result<VolumeReading, Error> {
         self.change(Target::BenchEdge(target), || true)
+    }
+
+    fn write_levels_with(
+        &self,
+        plan: impl FnOnce(VolumeReading) -> Result<(u8, Balance), Error>,
+        active: impl Fn() -> bool,
+    ) -> Result<VolumeReading, Error> {
+        write_levels(
+            || self.volume_reading(),
+            |report| {
+                hid::write_report(
+                    &self.handle,
+                    report,
+                    "sending a volume output report",
+                    self.trace,
+                )
+            },
+            plan,
+            active,
+        )
     }
 
     fn change(&self, target: Target, active: impl Fn() -> bool) -> Result<VolumeReading, Error> {
@@ -323,6 +464,55 @@ fn send_setting(
     Ok(())
 }
 
+fn plan_volume_step(before: VolumeReading, target: u8) -> Result<(u8, Balance), Error> {
+    let balance = before.balance().ok_or(Error::BalanceUnknown(before))?;
+    Ok((target, balance))
+}
+
+fn write_levels(
+    mut read: impl FnMut() -> Result<VolumeReading, Error>,
+    mut write: impl FnMut(&[u8; 17]) -> Result<(), Error>,
+    plan: impl FnOnce(VolumeReading) -> Result<(u8, Balance), Error>,
+    active: impl Fn() -> bool,
+) -> Result<VolumeReading, Error> {
+    if !active() {
+        return Err(Error::SessionEnded);
+    }
+    let before = read().map_err(|source| Error::ReadBeforeWrite(Box::new(source)))?;
+    let (step, balance) = plan(before)?;
+    if !(MIN_TARGET..=MAX_TARGET).contains(&before.step())
+        || !(MIN_TARGET..=MAX_TARGET).contains(&step)
+    {
+        return Err(Error::UnverifiedEdge);
+    }
+    let target = VolumeReading::for_levels(step, balance);
+    if before == target {
+        return Ok(before);
+    }
+    for report in &protocol::volume_writes([target.reg_10, target.reg_11]) {
+        if !active() {
+            return Err(Error::SessionEnded);
+        }
+        let command = report[1];
+        write(report).map_err(|source| Error::VolumeWriteUnknown {
+            command,
+            source: Box::new(source),
+        })?;
+    }
+
+    if !active() {
+        return Err(Error::SessionEnded);
+    }
+    let observed = read().map_err(|source| Error::ReadBackUnknown(Box::new(source)))?;
+    if observed != target {
+        return Err(Error::UnexpectedReadBack {
+            expected: target,
+            observed,
+        });
+    }
+    Ok(observed)
+}
+
 fn change_volume(
     mut read: impl FnMut() -> Result<VolumeReading, Error>,
     mut write: impl FnMut(&[u8; 17]) -> Result<(), Error>,
@@ -336,7 +526,6 @@ fn change_volume(
     let before = read().map_err(|source| Error::ReadBeforeWrite(Box::new(source)))?;
     let target_step = match requested {
         Target::Down => before.step().checked_sub(1).ok_or(Error::AtMinimum)?,
-        Target::Step(step) if (MIN_TARGET..=MAX_TARGET).contains(&step) => step,
         Target::BenchEdge(step @ (0 | 100)) if before.adjustable() => step,
         Target::BenchEdge(1) if before.step() == 0 => 1,
         _ => return Err(Error::UnverifiedEdge),
@@ -346,18 +535,12 @@ fn change_volume(
     if !before.centered() {
         return Err(Error::UnconfirmedCenter(before));
     }
-    if matches!(requested, Target::Step(_)) && !before.adjustable() {
-        return Err(Error::UnverifiedEdge);
-    }
     let code = protocol::volume_code(target_step);
     let target = VolumeReading {
         reg_10: code,
         reg_11: code,
     };
     progress(VolumeDownEvent::Planned { before, target });
-    if matches!(requested, Target::Step(_)) && before == target {
-        return Ok(before);
-    }
     for report in &protocol::volume_writes([code, code]) {
         if !active() {
             return Err(Error::SessionEnded);
@@ -405,6 +588,8 @@ pub enum Error {
     UnverifiedEdge,
     SessionEnded,
     UnconfirmedCenter(VolumeReading),
+    BalanceUnknown(VolumeReading),
+    StateChanged(VolumeReading),
     ReadBeforeWrite(Box<Error>),
     VolumeWriteUnknown {
         command: u8,
@@ -451,6 +636,14 @@ impl fmt::Display for Error {
             Self::UnconfirmedCenter(reading) => write!(
                 formatter,
                 "Cannot confirm centered balance ({reading}); no volume write sent. Center the balance and read again at a low, nonzero step."
+            ),
+            Self::BalanceUnknown(reading) => write!(
+                formatter,
+                "Cannot determine channel balance ({reading}); no volume write sent. Choose a balance first."
+            ),
+            Self::StateChanged(reading) => write!(
+                formatter,
+                "DAC state changed before writing ({reading}); no volume write sent."
             ),
             Self::ReadBeforeWrite(source) => write!(
                 formatter,
@@ -804,7 +997,7 @@ mod tests {
         };
         let mut reads = [BEFORE, target].into_iter();
         let mut stored = Vec::new();
-        let verified = change_volume(
+        let verified = write_levels(
             || Ok(reads.next().unwrap()),
             |report| {
                 if matches!(report[1], 0x13 | 0x14) {
@@ -812,8 +1005,7 @@ mod tests {
                 }
                 Ok(())
             },
-            Target::Step(33),
-            |_| {},
+            |before| plan_volume_step(before, 33),
             || true,
         )
         .unwrap();
@@ -831,24 +1023,27 @@ mod tests {
             reg_10: 0,
             reg_11: 0,
         };
-        for (reading, target) in [
-            (BEFORE, Target::Step(0)),
-            (BEFORE, Target::Step(100)),
-            (minimum, Target::Step(1)),
-            (maximum, Target::Step(99)),
-            (maximum, Target::BenchEdge(1)),
-        ] {
+        for (reading, step) in [(BEFORE, 0), (BEFORE, 100), (minimum, 1), (maximum, 99)] {
             assert!(
-                change_volume(
+                write_levels(
                     || Ok(reading),
                     |_| panic!("unexpected write"),
-                    target,
-                    |_| {},
+                    |before| plan_volume_step(before, step),
                     || true,
                 )
                 .is_err()
             );
         }
+        assert!(
+            change_volume(
+                || Ok(maximum),
+                |_| panic!("unexpected write"),
+                Target::BenchEdge(1),
+                |_| {},
+                || true,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -856,7 +1051,7 @@ mod tests {
         let active = std::cell::Cell::new(true);
         let mut reads = [BEFORE].into_iter();
         let mut sent = Vec::new();
-        let result = change_volume(
+        let result = write_levels(
             || Ok(reads.next().unwrap()),
             |report| {
                 sent.push(report[1]);
@@ -865,11 +1060,349 @@ mod tests {
                 }
                 Ok(())
             },
-            Target::Step(27),
-            |_| {},
+            |before| plan_volume_step(before, 27),
             || active.get(),
         );
         assert!(matches!(result, Err(Error::SessionEnded)));
         assert_eq!(sent, [0x01, 0x02, 0x09, 0x0a, 0x13]);
+    }
+
+    #[test]
+    fn parses_and_displays_balance_values() {
+        assert_eq!(Balance::default(), Balance::CENTER);
+        assert_eq!(Balance::CENTER.offset(), 0);
+        assert_eq!(Balance::CENTER.to_string(), "Center");
+        assert_eq!(Balance::new(-3).unwrap().to_string(), "L3");
+        assert_eq!(Balance::new(10).unwrap().to_string(), "R10");
+        assert_eq!(Balance::new(-11), None);
+        assert_eq!(Balance::new(11), None);
+
+        for text in ["c", "C", "center", "Center", "CENTER", "0"] {
+            assert_eq!(text.parse::<Balance>(), Ok(Balance::CENTER), "{text}");
+        }
+        for offset in 1..=Balance::MAX_OFFSET {
+            assert_eq!(
+                format!("L{offset}").parse(),
+                Ok(Balance::new(-offset).unwrap())
+            );
+            assert_eq!(
+                format!("l{offset}").parse(),
+                Ok(Balance::new(-offset).unwrap())
+            );
+            assert_eq!(
+                format!("R{offset}").parse(),
+                Ok(Balance::new(offset).unwrap())
+            );
+            assert_eq!(
+                format!("r{offset}").parse(),
+                Ok(Balance::new(offset).unwrap())
+            );
+        }
+        for invalid in [
+            "", "L0", "R0", "L11", "R11", "-1", "-10", "1", "+1", "L-1", "R+1", "L01", "R05", "X3",
+        ] {
+            assert!(invalid.parse::<Balance>().is_err(), "{invalid}");
+        }
+
+        assert_eq!(
+            VolumeReading {
+                reg_10: 0x59,
+                reg_11: 0x5c,
+            }
+            .to_string(),
+            "step=28 balance=L3 reg_0x10=0x59 reg_0x11=0x5C"
+        );
+        assert_eq!(
+            VolumeReading {
+                reg_10: 5,
+                reg_11: 0,
+            }
+            .to_string(),
+            "step=95 balance=unknown reg_0x10=0x05 reg_0x11=0x00"
+        );
+    }
+
+    #[test]
+    fn infers_balance_from_register_pairs_or_returns_none_when_ambiguous() {
+        let b = |offset| Balance::new(offset).unwrap();
+        assert_eq!(BEFORE.balance(), Some(Balance::CENTER));
+        assert_eq!(
+            VolumeReading {
+                reg_10: 154,
+                reg_11: 154,
+            }
+            .balance(),
+            Some(Balance::CENTER)
+        );
+        assert_eq!(
+            VolumeReading {
+                reg_10: 0x59,
+                reg_11: 0x5c,
+            }
+            .balance(),
+            Some(b(-3))
+        );
+        assert_eq!(
+            VolumeReading {
+                reg_10: 0x5c,
+                reg_11: 0x59,
+            }
+            .balance(),
+            Some(b(3))
+        );
+        assert_eq!(
+            VolumeReading {
+                reg_10: 10,
+                reg_11: 0,
+            }
+            .balance(),
+            Some(b(10))
+        );
+        assert_eq!(
+            VolumeReading {
+                reg_10: 0,
+                reg_11: 10,
+            }
+            .balance(),
+            Some(b(-10))
+        );
+
+        for ambiguous in [
+            VolumeReading {
+                reg_10: 0,
+                reg_11: 0,
+            },
+            VolumeReading {
+                reg_10: 0x5c,
+                reg_11: 0x51,
+            },
+            VolumeReading {
+                reg_10: 0x51,
+                reg_11: 0x5c,
+            },
+            VolumeReading {
+                reg_10: 5,
+                reg_11: 0,
+            },
+            VolumeReading {
+                reg_10: 0,
+                reg_11: 9,
+            },
+            VolumeReading {
+                reg_10: 11,
+                reg_11: 0,
+            },
+        ] {
+            assert_eq!(ambiguous.balance(), None, "{ambiguous:?}");
+        }
+    }
+
+    #[test]
+    fn resolves_clipped_balance_with_matching_hint_and_ignores_hint_when_unique() {
+        let b = |offset| Balance::new(offset).unwrap();
+        let clipped = VolumeReading {
+            reg_10: 5,
+            reg_11: 0,
+        };
+        assert_eq!(clipped.balance(), None);
+        assert_eq!(clipped.balance_with_hint(Some(b(10))), Some(b(10)));
+        assert_eq!(clipped.balance_with_hint(Some(b(5))), Some(b(5)));
+        assert_eq!(clipped.balance_with_hint(Some(b(4))), None);
+        assert_eq!(clipped.balance_with_hint(Some(b(-10))), None);
+        assert_eq!(clipped.balance_with_hint(None), None);
+
+        let unique = VolumeReading {
+            reg_10: 0x59,
+            reg_11: 0x5c,
+        };
+        assert_eq!(unique.balance_with_hint(Some(b(4))), Some(b(-3)));
+    }
+
+    #[test]
+    fn round_trips_step_and_balance_across_unclipped_range() {
+        for step in 1..=89 {
+            for offset in -Balance::MAX_OFFSET..=Balance::MAX_OFFSET {
+                let balance = Balance::new(offset).unwrap();
+                let reading = VolumeReading::for_levels(step, balance);
+                assert_eq!(reading.step(), step, "step={step} offset={offset}");
+                assert_eq!(
+                    reading.balance(),
+                    Some(balance),
+                    "step={step} offset={offset}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn write_levels_sends_balanced_channel_reports_and_verifies_readback() {
+        let r3 = Balance::new(3).unwrap();
+        let target = VolumeReading::for_levels(28, r3);
+        assert_eq!(
+            target,
+            VolumeReading {
+                reg_10: 0x5c,
+                reg_11: 0x59,
+            }
+        );
+
+        let mut reads = [BEFORE, target].into_iter();
+        let mut sent = Vec::new();
+        let observed = write_levels(
+            || Ok(reads.next().unwrap()),
+            |report| {
+                sent.push(*report);
+                Ok(())
+            },
+            |_| Ok((28, r3)),
+            || true,
+        )
+        .unwrap();
+
+        assert_eq!(observed, target);
+        assert_eq!(sent.len(), 10);
+        assert_eq!(
+            sent[0],
+            [
+                0, 0x01, 0x11, 0x88, 0x60, 0, 0, 5, 9, 0, 1, 0, 0x5c, 0, 0, 0, 0
+            ]
+        );
+        assert_eq!(
+            sent[9],
+            [
+                0, 0x14, 0x11, 0xa0, 0xa2, 0, 0x11, 1, 0x59, 0, 0, 0, 0, 0, 0, 0, 0
+            ]
+        );
+    }
+
+    #[test]
+    fn write_levels_skips_writes_on_noop_or_plan_error_and_handles_mid_write_failures() {
+        let r3 = Balance::new(3).unwrap();
+        let target = VolumeReading::for_levels(28, r3);
+
+        // No-op when before == target.
+        let noop = write_levels(
+            || Ok(target),
+            |_| panic!("unexpected write"),
+            |_| Ok((28, r3)),
+            || true,
+        )
+        .unwrap();
+        assert_eq!(noop, target);
+
+        // Plan error sends no reports.
+        let plan_err = write_levels(
+            || Ok(BEFORE),
+            |_| panic!("unexpected write"),
+            |before| Err(Error::StateChanged(before)),
+            || true,
+        );
+        assert!(matches!(plan_err, Err(Error::StateChanged(r)) if r == BEFORE));
+
+        // Failure at 0x13 stops before right-channel reports.
+        let mut sent = Vec::new();
+        let write_err = write_levels(
+            || Ok(BEFORE),
+            |report| {
+                sent.push(report[1]);
+                if report[1] == protocol::LEFT_VOLUME_STORE {
+                    Err(Error::Timeout)
+                } else {
+                    Ok(())
+                }
+            },
+            |_| Ok((28, r3)),
+            || true,
+        );
+        assert!(matches!(
+            write_err,
+            Err(Error::VolumeWriteUnknown { command: 0x13, .. })
+        ));
+        assert_eq!(sent, [0x01, 0x02, 0x09, 0x0a, 0x13]);
+
+        // Session ending after 0x13 stops before report 0x03.
+        let active = std::cell::Cell::new(true);
+        let mut sent = Vec::new();
+        let session_err = write_levels(
+            || Ok(BEFORE),
+            |report| {
+                sent.push(report[1]);
+                if report[1] == protocol::LEFT_VOLUME_STORE {
+                    active.set(false);
+                }
+                Ok(())
+            },
+            |_| Ok((28, r3)),
+            || active.get(),
+        );
+        assert!(matches!(session_err, Err(Error::SessionEnded)));
+        assert_eq!(sent, [0x01, 0x02, 0x09, 0x0a, 0x13]);
+
+        // Readback mismatch reports UnexpectedReadBack.
+        let mismatched = VolumeReading {
+            reg_10: 0x5c,
+            reg_11: 0x5c,
+        };
+        let mut reads = [BEFORE, mismatched].into_iter();
+        let readback_err = write_levels(
+            || Ok(reads.next().unwrap()),
+            |_| Ok(()),
+            |_| Ok((28, r3)),
+            || true,
+        );
+        assert!(matches!(
+            readback_err,
+            Err(Error::UnexpectedReadBack { expected, observed })
+                if expected == target && observed == mismatched
+        ));
+    }
+
+    #[test]
+    fn set_volume_preserves_inferred_balance_and_rejects_unknown_balance() {
+        let l3 = Balance::new(-3).unwrap();
+        let before = VolumeReading::for_levels(28, l3);
+        let expected = VolumeReading::for_levels(33, l3);
+        let mut reads = [before, expected].into_iter();
+        let mut stored = Vec::new();
+
+        let verified = write_levels(
+            || Ok(reads.next().unwrap()),
+            |report| {
+                if matches!(report[1], 0x13 | 0x14) {
+                    stored.push((report[6], report[8]));
+                }
+                Ok(())
+            },
+            |reading| plan_volume_step(reading, 33),
+            || true,
+        )
+        .unwrap();
+
+        assert_eq!(verified, expected);
+        assert_eq!(stored, [(0x10, expected.reg_10), (0x11, expected.reg_11)]);
+
+        for unknown in [
+            VolumeReading {
+                reg_10: 5,
+                reg_11: 0,
+            },
+            VolumeReading {
+                reg_10: 0,
+                reg_11: 0,
+            },
+            VolumeReading {
+                reg_10: 0x5c,
+                reg_11: 0x50,
+            },
+        ] {
+            let err = write_levels(
+                || Ok(unknown),
+                |_| panic!("unexpected write"),
+                |reading| plan_volume_step(reading, 30),
+                || true,
+            )
+            .unwrap_err();
+            assert!(matches!(err, Error::BalanceUnknown(r) if r == unknown));
+        }
     }
 }

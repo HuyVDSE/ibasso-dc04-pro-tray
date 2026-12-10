@@ -243,7 +243,7 @@ fn notice_text(notice: Notice<'_>) -> Option<String> {
             Some(format!("DC04 Pro \u{00B7} {step}/{MAX_TARGET}"))
         }
         Notice::Outcome(NudgeOutcome::Locked) => {
-            Some("DC04 Pro \u{00B7} Volume locked: channels differ".into())
+            Some("DC04 Pro \u{00B7} Volume locked: balance unknown".into())
         }
         Notice::Outcome(NudgeOutcome::Failed(_)) => {
             Some("DC04 Pro \u{00B7} Volume change failed".into())
@@ -398,7 +398,7 @@ mod tests {
         );
         assert_eq!(
             notice_text(Notice::Outcome(&NudgeOutcome::Locked)).as_deref(),
-            Some("DC04 Pro \u{00B7} Volume locked: channels differ")
+            Some("DC04 Pro \u{00B7} Volume locked: balance unknown")
         );
         assert_eq!(
             notice_text(Notice::Outcome(&NudgeOutcome::Failed("hid error".into()))).as_deref(),

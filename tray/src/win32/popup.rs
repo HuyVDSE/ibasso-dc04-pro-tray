@@ -2,9 +2,9 @@ pub(super) mod paint;
 pub(super) mod theme;
 
 use super::{App, app, point, wide};
-use crate::worker::{SettingsSnapshot, Snapshot, Status};
+use crate::worker::{BalanceState, SettingsSnapshot, Snapshot, Status};
 use ibasso_dc04_pro::dc04::{
-    DacSetting, DigitalFilter, GainLevel, MAX_TARGET, MIN_TARGET, OutputMode, SettingKind,
+    Balance, DacSetting, DigitalFilter, GainLevel, MAX_TARGET, MIN_TARGET, OutputMode, SettingKind,
 };
 use paint::{Painter, TextRole};
 use std::cell::{Cell, RefCell};
@@ -73,6 +73,16 @@ const SETTING_GROUPS: [GroupSpec; 3] = [
     },
 ];
 
+const BALANCE_LABELS: [&str; 3] = ["◀ L", "Center", "R ▶"];
+
+struct BalanceLayout {
+    card: RECT,
+    label: RECT,
+    value: RECT,
+    buttons: [RECT; 3],
+    status: RECT,
+}
+
 struct GroupLayout {
     card: RECT,
     label: RECT,
@@ -88,6 +98,7 @@ struct Layout {
     volume_label: RECT,
     volume_value: RECT,
     slider: RECT,
+    balance: BalanceLayout,
     groups: [GroupLayout; 3],
 }
 
@@ -114,6 +125,33 @@ impl Layout {
         let value_left = inner_right - 76;
 
         let mut cursor = volume_bottom;
+        let balance = {
+            let count = BALANCE_LABELS.len() as i32;
+            let card_top = cursor + card_gap;
+            let label_top = card_top + card_y;
+            let buttons_top = label_top + row + button_gap;
+            let buttons_bottom = buttons_top + 30;
+            let status_top = buttons_bottom + button_gap;
+            let card_bottom = status_top + row + card_y;
+            let buttons_width = inner_right - inner_left - (count - 1) * button_gap;
+            cursor = card_bottom;
+            BalanceLayout {
+                card: rect(padding, card_top, right, card_bottom),
+                label: rect(inner_left, label_top, value_left, label_top + row),
+                value: rect(value_left, label_top, inner_right, label_top + row),
+                buttons: std::array::from_fn(|index| {
+                    let index = index as i32;
+                    let start = inner_left + index * button_gap;
+                    rect(
+                        start + index * buttons_width / count,
+                        buttons_top,
+                        start + (index + 1) * buttons_width / count,
+                        buttons_bottom,
+                    )
+                }),
+                status: rect(inner_left, status_top, inner_right, status_top + row),
+            }
+        };
         let groups = std::array::from_fn(|group_index| {
             let count = SETTING_GROUPS[group_index].settings.len() as i32;
             let card_top = cursor + card_gap;
@@ -160,9 +198,19 @@ impl Layout {
                 volume_label_top + row,
             ),
             slider: rect(inner_left, slider_top, inner_right, slider_bottom),
+            balance,
             groups,
         }
     }
+}
+
+struct BalanceControls {
+    label: HWND,
+    value: HWND,
+    buttons: [HWND; 3],
+    status: HWND,
+    displayed: RefCell<(String, String, Ink)>,
+    targets: Cell<[Option<Balance>; 3]>,
 }
 
 struct SettingGroup {
@@ -181,11 +229,13 @@ pub struct Popup {
     volume: HWND,
     value: HWND,
     slider: HWND,
+    balance: BalanceControls,
     groups: [SettingGroup; 3],
     painter: Painter,
     palette: Cell<Palette>,
     dpi: Cell<u32>,
     enabled_epoch: Cell<Option<u64>>,
+    balance_epoch: Cell<Option<u64>>,
     settings_epoch: Cell<Option<u64>>,
     drag: Cell<Option<u64>>,
     key: Cell<Option<(usize, u64)>>,
@@ -211,14 +261,15 @@ impl Popup {
                 None,
             )
         };
-        let setting_button = |setting| {
-            let label = wide(setting_label(setting));
+        let owner_button = |caption: &str| {
+            let label = wide(caption);
             child(
                 w!("BUTTON"),
                 PCWSTR(label.as_ptr()),
                 WS_TABSTOP | WS_DISABLED | WINDOW_STYLE(BS_OWNERDRAW as u32),
             )
         };
+        let setting_button = |setting| owner_button(setting_label(setting));
         let label = |caption| child(w!("STATIC"), caption, WINDOW_STYLE(0));
         let dpi = window_dpi(hwnd);
         let title = label(w!("iBasso DC04 Pro"))?;
@@ -231,6 +282,22 @@ impl Popup {
             w!("DAC Volume"),
             WS_TABSTOP | WINDOW_STYLE(TBS_NOTICKS),
         )?;
+        let balance_value = label(w!("—"))?;
+        let balance_label = label(w!("Channel Balance"))?;
+        let balance_buttons = [
+            owner_button(BALANCE_LABELS[0])?,
+            owner_button(BALANCE_LABELS[1])?,
+            owner_button(BALANCE_LABELS[2])?,
+        ];
+        let balance_status = label(w!("—"))?;
+        let balance = BalanceControls {
+            label: balance_label,
+            value: balance_value,
+            buttons: balance_buttons,
+            status: balance_status,
+            displayed: RefCell::new(("—".into(), "—".into(), Ink::Secondary)),
+            targets: Cell::new([None, None, None]),
+        };
         let mut groups = Vec::with_capacity(SETTING_GROUPS.len());
         for spec in &SETTING_GROUPS {
             let group_title = wide(spec.title);
@@ -259,11 +326,13 @@ impl Popup {
             volume,
             value,
             slider,
+            balance,
             groups,
             painter: Painter::new()?,
             palette: Cell::new(Palette::system()),
             dpi: Cell::new(dpi),
             enabled_epoch: Cell::new(None),
+            balance_epoch: Cell::new(None),
             settings_epoch: Cell::new(None),
             drag: Cell::new(None),
             key: Cell::new(None),
@@ -271,14 +340,21 @@ impl Popup {
             displayed: Cell::new(("", None, Ink::Secondary)),
         };
         unsafe {
-            for label in [this.title, this.status, this.volume, this.value]
-                .into_iter()
-                .chain(
-                    this.groups
-                        .iter()
-                        .flat_map(|group| [group.label, group.status]),
-                )
-            {
+            for label in [
+                this.title,
+                this.status,
+                this.volume,
+                this.value,
+                this.balance.label,
+                this.balance.value,
+                this.balance.status,
+            ]
+            .into_iter()
+            .chain(
+                this.groups
+                    .iter()
+                    .flat_map(|group| [group.label, group.status]),
+            ) {
                 SetWindowSubclass(label, Some(label_proc), 1, 0).ok()?;
             }
             SetWindowSubclass(this.slider, Some(slider_proc), 1, 0).ok()?;
@@ -444,8 +520,12 @@ impl Popup {
             (self.volume, layout.volume_label),
             (self.value, layout.volume_value),
             (self.slider, layout.slider),
+            (self.balance.label, layout.balance.label),
+            (self.balance.value, layout.balance.value),
+            (self.balance.status, layout.balance.status),
         ]
         .into_iter()
+        .chain(self.balance.buttons.into_iter().zip(layout.balance.buttons))
         .chain(
             self.groups
                 .iter()
@@ -532,7 +612,8 @@ impl Popup {
                     palette.background,
                     palette.border,
                 );
-                for card in std::iter::once(layout.volume_card)
+                for card in [layout.volume_card, layout.balance.card]
+                    .into_iter()
                     .chain(layout.groups.iter().map(|group| group.card))
                 {
                     canvas.panel(card, CARD_RADIUS, palette.card, palette.border);
@@ -548,10 +629,11 @@ impl Popup {
             return false;
         };
         let hwnd = draw.hwndItem;
-        if !self
-            .groups
-            .iter()
-            .any(|group| group.buttons.contains(&hwnd))
+        if !self.balance.buttons.contains(&hwnd)
+            && !self
+                .groups
+                .iter()
+                .any(|group| group.buttons.contains(&hwnd))
         {
             return false;
         }
@@ -599,10 +681,19 @@ impl Popup {
             (TextRole::Title, palette.background, Ink::Text)
         } else if hwnd == self.status {
             (TextRole::Status, palette.background, self.displayed.get().2)
-        } else if hwnd == self.value {
+        } else if hwnd == self.value || hwnd == self.balance.value {
             (TextRole::Value, palette.card, Ink::Text)
-        } else if hwnd == self.volume || self.groups.iter().any(|group| group.label == hwnd) {
+        } else if hwnd == self.volume
+            || hwnd == self.balance.label
+            || self.groups.iter().any(|group| group.label == hwnd)
+        {
             (TextRole::Body, palette.card, Ink::Text)
+        } else if hwnd == self.balance.status {
+            (
+                TextRole::Status,
+                palette.card,
+                self.balance.displayed.borrow().2,
+            )
         } else if let Some(group) = self.groups.iter().find(|group| group.status == hwnd) {
             (TextRole::Status, palette.card, group.displayed.borrow().1)
         } else {
@@ -651,9 +742,22 @@ impl Popup {
     }
 
     pub fn command(&self, app: &App, wp: WPARAM, lp: LPARAM) {
-        if (wp.0 >> 16) as u16 == BN_CLICKED as u16
-            && self.visible()
-            && let Some(epoch) = self.settings_epoch.get()
+        if (wp.0 >> 16) as u16 != BN_CLICKED as u16 || !self.visible() {
+            return;
+        }
+        if let Some(epoch) = self.balance_epoch.get()
+            && let Some(index) = self
+                .balance
+                .buttons
+                .iter()
+                .position(|&button| button.0 as isize == lp.0)
+            && let Some(balance) = self.balance.targets.get()[index]
+        {
+            app.worker.submit_balance(epoch, balance);
+            self.render(app.worker.view().volume);
+            return;
+        }
+        if let Some(epoch) = self.settings_epoch.get()
             && let Some(setting) = self.groups.iter().find_map(|group| {
                 group
                     .buttons
@@ -728,25 +832,7 @@ impl Popup {
                 }
             }
         }
-        let (status, confirmed, ink) = match snapshot.status {
-            Status::Reading => ("Reading volume…", None, Ink::Secondary),
-            Status::Offline => ("DAC disconnected", None, Ink::Secondary),
-            Status::Multiple => ("Connect only one DC04 Pro", None, Ink::Warning),
-            Status::Unavailable => ("Unable to read DAC · Retrying", None, Ink::Warning),
-            Status::Sync => ("Sync needed · Reading DAC again…", None, Ink::Warning),
-            Status::Read(reading) => {
-                let (status, ink) = if !reading.centered() {
-                    ("Center balance unconfirmed", Ink::Warning)
-                } else if !reading.adjustable() {
-                    ("Volume limit unverified", Ink::Warning)
-                } else if snapshot.requested.is_some() {
-                    ("Adjusting volume…", Ink::Secondary)
-                } else {
-                    ("Connected via USB", Ink::Success)
-                };
-                (status, Some(reading.step()), ink)
-            }
-        };
+        let (status, confirmed, ink) = volume_status(&snapshot);
         let step = if self.drag.get().is_some() {
             Some(self.position())
         } else {
@@ -766,6 +852,42 @@ impl Popup {
             );
             unsafe {
                 let _ = InvalidateRect(Some(self.slider), None, false);
+            }
+        }
+        self.render_balance(snapshot);
+    }
+
+    fn render_balance(&self, snapshot: Snapshot) {
+        let balance_epoch = snapshot.balance_adjustable().then_some(snapshot.epoch);
+        self.balance_epoch.set(balance_epoch);
+        let targets = balance_targets(&snapshot);
+        let old_targets = self.balance.targets.replace(targets);
+        for ((&button, old), next) in self.balance.buttons.iter().zip(old_targets).zip(targets) {
+            if old.is_some() != next.is_some() {
+                unsafe {
+                    let _ = EnableWindow(button, next.is_some());
+                }
+            }
+        }
+        let next = balance_status(&snapshot);
+        let (value_changed, status_changed, ink_changed) = {
+            let mut displayed = self.balance.displayed.borrow_mut();
+            let value_changed = displayed.0 != next.0;
+            let status_changed = displayed.1 != next.1;
+            let ink_changed = displayed.2 != next.2;
+            if value_changed || status_changed || ink_changed {
+                *displayed = next.clone();
+            }
+            (value_changed, status_changed, ink_changed)
+        };
+        if value_changed {
+            set_label(self.balance.value, &next.0);
+        }
+        if status_changed {
+            set_label(self.balance.status, &next.1);
+        } else if ink_changed {
+            unsafe {
+                let _ = InvalidateRect(Some(self.balance.status), None, false);
             }
         }
     }
@@ -840,6 +962,76 @@ fn set_label(hwnd: HWND, label: &str) {
 fn window_dpi(hwnd: HWND) -> u32 {
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     if dpi == 0 { 96 } else { dpi }
+}
+
+fn volume_status(snapshot: &Snapshot) -> (&'static str, Option<u8>, Ink) {
+    match snapshot.status {
+        Status::Reading => ("Reading volume…", None, Ink::Secondary),
+        Status::Offline => ("DAC disconnected", None, Ink::Secondary),
+        Status::Multiple => ("Connect only one DC04 Pro", None, Ink::Warning),
+        Status::Unavailable => ("Unable to read DAC · Retrying", None, Ink::Warning),
+        Status::Sync => ("Sync needed · Reading DAC again…", None, Ink::Warning),
+        Status::Read(reading) => {
+            let (status, ink) = match snapshot.balance {
+                BalanceState::NeedsSync => ("Sync needed · Choose a balance", Ink::Warning),
+                BalanceState::Unknown => ("Balance unknown · Choose a balance", Ink::Warning),
+                BalanceState::Known(_) if !snapshot.adjustable() => {
+                    ("Volume limit unverified", Ink::Warning)
+                }
+                BalanceState::Known(_) if snapshot.requested_balance.is_some() => {
+                    ("Adjusting balance…", Ink::Secondary)
+                }
+                BalanceState::Known(_) if snapshot.requested.is_some() => {
+                    ("Adjusting volume…", Ink::Secondary)
+                }
+                BalanceState::Known(_) => ("Connected via USB", Ink::Success),
+            };
+            (status, Some(reading.step()), ink)
+        }
+    }
+}
+
+fn balance_status(snapshot: &Snapshot) -> (String, String, Ink) {
+    let value = if let Some(balance) = snapshot.requested_balance {
+        balance.to_string()
+    } else {
+        match (snapshot.status, snapshot.balance) {
+            (Status::Read(_), BalanceState::Known(balance)) => balance.to_string(),
+            (Status::Read(_), BalanceState::Unknown | BalanceState::NeedsSync) => "Unknown".into(),
+            _ => "—".into(),
+        }
+    };
+    let (status, ink) = if let Some(balance) = snapshot.requested_balance {
+        (format!("Sending {balance}…"), Ink::Secondary)
+    } else {
+        match (snapshot.status, snapshot.balance) {
+            (Status::Read(_), BalanceState::Known(_)) => ("Read from DAC".into(), Ink::Secondary),
+            (Status::Read(_), BalanceState::Unknown) => (
+                "Cannot read balance · Choose Center to sync".into(),
+                Ink::Warning,
+            ),
+            (Status::Read(_), BalanceState::NeedsSync) => (
+                "Write interrupted · Choose Center to sync".into(),
+                Ink::Warning,
+            ),
+            _ => ("—".into(), Ink::Secondary),
+        }
+    };
+    (value, status, ink)
+}
+
+fn balance_targets(snapshot: &Snapshot) -> [Option<Balance>; 3] {
+    if !snapshot.balance_adjustable() {
+        return [None, None, None];
+    }
+    let (left, right) = match snapshot.balance {
+        BalanceState::Known(balance) => (
+            Balance::new(balance.offset() - 1),
+            Balance::new(balance.offset() + 1),
+        ),
+        BalanceState::Unknown | BalanceState::NeedsSync => (None, None),
+    };
+    [left, Some(Balance::CENTER), right]
 }
 
 fn setting_label(setting: DacSetting) -> &'static str {
@@ -1141,6 +1333,172 @@ mod tests {
         );
     }
 
+    fn volume_snapshot(status: Status, balance: BalanceState) -> Snapshot {
+        Snapshot {
+            epoch: 1,
+            status,
+            requested: None,
+            balance,
+            requested_balance: None,
+        }
+    }
+
+    #[test]
+    fn balance_status_covers_all_cases() {
+        let mut requested = volume_snapshot(read_status(), BalanceState::Known(Balance::CENTER));
+        requested.requested_balance = Balance::new(-3);
+        assert_eq!(
+            balance_status(&requested),
+            ("L3".into(), "Sending L3…".into(), Ink::Secondary)
+        );
+
+        let known_center = volume_snapshot(read_status(), BalanceState::Known(Balance::CENTER));
+        assert_eq!(
+            balance_status(&known_center),
+            ("Center".into(), "Read from DAC".into(), Ink::Secondary)
+        );
+
+        let known_right =
+            volume_snapshot(read_status(), BalanceState::Known(Balance::new(3).unwrap()));
+        assert_eq!(
+            balance_status(&known_right),
+            ("R3".into(), "Read from DAC".into(), Ink::Secondary)
+        );
+
+        let unknown = volume_snapshot(read_status(), BalanceState::Unknown);
+        assert_eq!(
+            balance_status(&unknown),
+            (
+                "Unknown".into(),
+                "Cannot read balance · Choose Center to sync".into(),
+                Ink::Warning
+            )
+        );
+
+        let needs_sync = volume_snapshot(read_status(), BalanceState::NeedsSync);
+        assert_eq!(
+            balance_status(&needs_sync),
+            (
+                "Unknown".into(),
+                "Write interrupted · Choose Center to sync".into(),
+                Ink::Warning
+            )
+        );
+
+        for status in [
+            Status::Offline,
+            Status::Reading,
+            Status::Multiple,
+            Status::Unavailable,
+            Status::Sync,
+        ] {
+            let offline = volume_snapshot(status, BalanceState::Unknown);
+            assert_eq!(
+                balance_status(&offline),
+                ("—".into(), "—".into(), Ink::Secondary)
+            );
+        }
+    }
+
+    #[test]
+    fn balance_targets_enables_and_computes_expected_buttons() {
+        let l10 = volume_snapshot(
+            read_status(),
+            BalanceState::Known(Balance::new(-10).unwrap()),
+        );
+        assert_eq!(
+            balance_targets(&l10),
+            [None, Some(Balance::CENTER), Balance::new(-9)]
+        );
+
+        let r10 = volume_snapshot(
+            read_status(),
+            BalanceState::Known(Balance::new(10).unwrap()),
+        );
+        assert_eq!(
+            balance_targets(&r10),
+            [Balance::new(9), Some(Balance::CENTER), None]
+        );
+
+        let unknown = volume_snapshot(read_status(), BalanceState::Unknown);
+        assert_eq!(
+            balance_targets(&unknown),
+            [None, Some(Balance::CENTER), None]
+        );
+
+        let needs_sync = volume_snapshot(read_status(), BalanceState::NeedsSync);
+        assert_eq!(
+            balance_targets(&needs_sync),
+            [None, Some(Balance::CENTER), None]
+        );
+
+        let mut sending = volume_snapshot(read_status(), BalanceState::Known(Balance::CENTER));
+        sending.requested_balance = Balance::new(1);
+        assert_eq!(balance_targets(&sending), [None, None, None]);
+
+        let offline = volume_snapshot(Status::Offline, BalanceState::Unknown);
+        assert_eq!(balance_targets(&offline), [None, None, None]);
+
+        let r3 = volume_snapshot(read_status(), BalanceState::Known(Balance::new(3).unwrap()));
+        assert_eq!(
+            balance_targets(&r3),
+            [Balance::new(2), Some(Balance::CENTER), Balance::new(4)]
+        );
+    }
+
+    #[test]
+    fn volume_status_covers_all_read_branches() {
+        let step = match read_status() {
+            Status::Read(reading) => reading.step(),
+            _ => unreachable!(),
+        };
+
+        let needs_sync = volume_snapshot(read_status(), BalanceState::NeedsSync);
+        assert_eq!(
+            volume_status(&needs_sync),
+            ("Sync needed · Choose a balance", Some(step), Ink::Warning)
+        );
+
+        let unknown = volume_snapshot(read_status(), BalanceState::Unknown);
+        assert_eq!(
+            volume_status(&unknown),
+            (
+                "Balance unknown · Choose a balance",
+                Some(step),
+                Ink::Warning
+            )
+        );
+
+        let max_step = Status::Read(VolumeReading::for_levels(100, Balance::CENTER));
+        let limit_unverified = volume_snapshot(max_step, BalanceState::Known(Balance::CENTER));
+        assert_eq!(
+            volume_status(&limit_unverified),
+            ("Volume limit unverified", Some(100), Ink::Warning)
+        );
+
+        let mut adjusting_balance =
+            volume_snapshot(read_status(), BalanceState::Known(Balance::CENTER));
+        adjusting_balance.requested_balance = Balance::new(-1);
+        assert_eq!(
+            volume_status(&adjusting_balance),
+            ("Adjusting balance…", Some(step), Ink::Secondary)
+        );
+
+        let mut adjusting_volume =
+            volume_snapshot(read_status(), BalanceState::Known(Balance::CENTER));
+        adjusting_volume.requested = Some(30);
+        assert_eq!(
+            volume_status(&adjusting_volume),
+            ("Adjusting volume…", Some(step), Ink::Secondary)
+        );
+
+        let connected = volume_snapshot(read_status(), BalanceState::Known(Balance::CENTER));
+        assert_eq!(
+            volume_status(&connected),
+            ("Connected via USB", Some(step), Ink::Success)
+        );
+    }
+
     #[test]
     fn layout_geometry_at_96_and_144_dpi() {
         for dpi in [96, 144] {
@@ -1149,6 +1507,7 @@ mod tests {
 
             let cards = [
                 layout.volume_card,
+                layout.balance.card,
                 layout.groups[0].card,
                 layout.groups[1].card,
                 layout.groups[2].card,
@@ -1163,6 +1522,45 @@ mod tests {
                 assert!(
                     pair[0].bottom < pair[1].top,
                     "cards overlap at {dpi} DPI: {:?} vs {:?}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+
+            let balance = &layout.balance;
+            assert!(
+                balance.card.left <= balance.label.left
+                    && balance.label.right <= balance.value.left
+                    && balance.value.right <= balance.card.right
+            );
+            assert!(
+                balance.card.top <= balance.label.top
+                    && balance.label.bottom <= balance.card.bottom
+            );
+            assert!(
+                balance.card.top <= balance.value.top
+                    && balance.value.bottom <= balance.card.bottom
+            );
+            assert!(
+                balance.card.left <= balance.status.left
+                    && balance.status.right <= balance.card.right
+            );
+            assert!(
+                balance.card.top <= balance.status.top
+                    && balance.status.bottom <= balance.card.bottom
+            );
+            for button in &balance.buttons {
+                assert!(button.left < button.right);
+                assert!(button.top < button.bottom);
+                assert!(balance.card.left <= button.left && button.right <= balance.card.right);
+                assert!(balance.card.top <= button.top && button.bottom <= balance.card.bottom);
+                assert!(balance.label.bottom <= button.top);
+                assert!(button.bottom <= balance.status.top);
+            }
+            for pair in balance.buttons.windows(2) {
+                assert!(
+                    pair[0].right < pair[1].left,
+                    "balance buttons overlap at {dpi} DPI: {:?} vs {:?}",
                     pair[0],
                     pair[1]
                 );
