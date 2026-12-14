@@ -7,13 +7,13 @@ use ibasso_dc04_pro::dc04::{
     Balance, DacSetting, DigitalFilter, EcoMode, GainLevel, MAX_TARGET, MIN_TARGET, OutputMode,
     SettingKind,
 };
-use paint::{Painter, TextRole};
+use paint::{Painter, Surface, TextRole};
 use std::cell::{Cell, RefCell};
 use theme::{Ink, Palette};
 use windows::{
     Win32::{
         Foundation::*,
-        Graphics::Gdi::*,
+        Graphics::{Dwm::*, Gdi::*},
         UI::{
             Accessibility::NotifyWinEvent,
             Controls::*,
@@ -246,6 +246,8 @@ pub struct Popup {
     groups: [SettingGroup; GROUP_COUNT],
     painter: Painter,
     palette: Cell<Palette>,
+    /// DWM accepted the Acrylic backdrop for the current palette.
+    acrylic: Cell<bool>,
     dpi: Cell<u32>,
     enabled_epoch: Cell<Option<u64>>,
     balance_epoch: Cell<Option<u64>>,
@@ -343,6 +345,7 @@ impl Popup {
             groups,
             painter: Painter::new()?,
             palette: Cell::new(Palette::system()),
+            acrylic: Cell::new(false),
             dpi: Cell::new(dpi),
             enabled_epoch: Cell::new(None),
             balance_epoch: Cell::new(None),
@@ -385,6 +388,7 @@ impl Popup {
             );
             let _ = EnableWindow(this.slider, false);
         }
+        this.apply_backdrop();
         this.layout(dpi);
         Ok(this)
     }
@@ -566,7 +570,17 @@ impl Popup {
                 );
             }
         }
+        self.update_region(&layout, dpi);
+        self.invalidate();
+    }
+
+    fn update_region(&self, layout: &Layout, dpi: u32) {
         unsafe {
+            if self.acrylic.get() {
+                // DWM rounds, borders and shadows the window; a region would clip the backdrop.
+                let _ = SetWindowRgn(self.hwnd, None, false);
+                return;
+            }
             // This region clips the top-level window; Direct2D paints the visible border.
             let diameter = px(2 * WINDOW_RADIUS, dpi);
             let region = CreateRoundRectRgn(
@@ -581,7 +595,41 @@ impl Popup {
                 let _ = DeleteObject(HGDIOBJ(region.0));
             }
         }
-        self.invalidate();
+    }
+
+    /// Applies the palette's DWM look; falls back to the opaque look when DWM refuses Acrylic
+    /// (Windows 11 before 22H2, or Windows 10).
+    fn apply_backdrop(&self) {
+        let palette = self.palette.get();
+        let set = |attribute: DWMWINDOWATTRIBUTE, value: i32| unsafe {
+            DwmSetWindowAttribute(
+                self.hwnd,
+                attribute,
+                std::ptr::from_ref(&value).cast(),
+                size_of::<i32>() as u32,
+            )
+        };
+        let _ = set(DWMWA_USE_IMMERSIVE_DARK_MODE, palette.dark.into());
+        let _ = set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0);
+        let acrylic = palette.acrylic
+            && set(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW.0).is_ok()
+            && unsafe {
+                DwmExtendFrameIntoClientArea(
+                    self.hwnd,
+                    &MARGINS {
+                        cxLeftWidth: -1,
+                        cxRightWidth: -1,
+                        cyTopHeight: -1,
+                        cyBottomHeight: -1,
+                    },
+                )
+            }
+            .is_ok();
+        if !acrylic {
+            let _ = set(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE.0);
+            let _ = unsafe { DwmExtendFrameIntoClientArea(self.hwnd, &MARGINS::default()) };
+        }
+        self.acrylic.set(acrylic);
     }
 
     pub fn invalidate(&self) {
@@ -598,6 +646,9 @@ impl Popup {
     pub fn theme_changed(&self) {
         let palette = Palette::system();
         if self.palette.replace(palette) != palette {
+            self.apply_backdrop();
+            let dpi = self.dpi.get();
+            self.update_region(&Layout::new(dpi), dpi);
             self.invalidate();
         }
     }
@@ -617,21 +668,34 @@ impl Popup {
             let dpi = self.dpi.get();
             let layout = Layout::new(dpi);
             let palette = self.palette.get();
-            let _ = self.painter.draw(dc, layout.bounds, dpi, |canvas| {
-                canvas.clear(palette.background);
-                canvas.panel(
-                    layout.bounds,
-                    WINDOW_RADIUS as f32,
-                    palette.background,
-                    palette.border,
-                );
-                for card in [layout.volume_card, layout.balance.card]
-                    .into_iter()
-                    .chain(layout.groups.iter().map(|group| group.card))
-                {
-                    canvas.panel(card, CARD_RADIUS, palette.card, palette.border);
-                }
-            });
+            let acrylic = self.acrylic.get();
+            let surface = if acrylic {
+                Surface::Backdrop
+            } else {
+                Surface::Opaque
+            };
+            let _ = self
+                .painter
+                .draw_on(surface, dc, layout.bounds, dpi, |canvas| {
+                    if acrylic {
+                        // The backdrop shows around the cards; DWM draws the window border.
+                        canvas.clear_transparent();
+                    } else {
+                        canvas.clear(palette.background);
+                        canvas.panel(
+                            layout.bounds,
+                            WINDOW_RADIUS as f32,
+                            palette.background,
+                            palette.border,
+                        );
+                    }
+                    for card in [layout.volume_card, layout.balance.card]
+                        .into_iter()
+                        .chain(layout.groups.iter().map(|group| group.card))
+                    {
+                        canvas.panel(card, CARD_RADIUS, palette.card, palette.border);
+                    }
+                });
             let _ = EndPaint(self.hwnd, &paint);
         }
     }
@@ -720,10 +784,23 @@ impl Popup {
             }
             GetWindowTextW(hwnd, &mut label)
         } as usize;
-        let _ = self.painter.draw(dc, client, self.dpi.get(), |canvas| {
-            canvas.clear(background);
-            canvas.text(&label[..len], role, client, palette.ink(ink));
-        });
+        // Labels outside the cards sit on the backdrop when Acrylic is on.
+        let on_backdrop = self.acrylic.get() && (hwnd == self.title || hwnd == self.status);
+        let surface = if on_backdrop {
+            Surface::Backdrop
+        } else {
+            Surface::Opaque
+        };
+        let _ = self
+            .painter
+            .draw_on(surface, dc, client, self.dpi.get(), |canvas| {
+                if on_backdrop {
+                    canvas.clear_transparent();
+                } else {
+                    canvas.clear(background);
+                }
+                canvas.text(&label[..len], role, client, palette.ink(ink));
+            });
     }
 
     pub fn render_settings(&self, snapshot: SettingsSnapshot) {
