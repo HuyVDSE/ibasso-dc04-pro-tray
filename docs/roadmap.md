@@ -10,8 +10,8 @@ Bản đã phát hành mới nhất là v0.6.0. App có popup chỉnh volume ph�
 | v0.4.0 | Chỉnh volume bằng phím tắt và thấy mức DAC vừa xác nhận | Phím tắt và lớp hiển thị hoạt động khi popup đóng, kể cả sau khi cắm lại DAC | Đã phát hành |
 | v0.5.0 | Chỉnh Channel Balance và vẫn chỉnh được volume khi balance lệch | Mọi đường ghi volume giữ đúng balance, đọc lại khớp cả hai kênh | Đã phát hành |
 | v0.6.0 | Bật/tắt Eco Mode | Đường ghi mới được kiểm chứng trên DAC thật | Đã phát hành |
-| v0.7.0 | Chọn tai nghe trong menu để áp dụng volume và mức trần đã lưu | Mọi đường chỉnh volume trong app đều tuân theo trần đang chọn | Dự kiến |
-| v0.8.0 | Thấy mức volume khi bấm nút trên thân DAC | Đọc đúng thay đổi khi popup đóng với chi phí chạy nền chấp nhận được | Dự kiến |
+| v0.7.0 | Thấy mức volume khi bấm nút trên thân DAC. Popup có nền Acrylic của Windows 11 | Đọc đúng thay đổi khi popup đóng với chi phí chạy nền chấp nhận được. Popup Acrylic đúng ở theme sáng/tối, khi tắt transparency, tương phản cao và DPI 150% | Dự kiến |
+| v0.8.0 | Chọn tai nghe trong menu để áp dụng volume và mức trần đã lưu | Mọi đường chỉnh volume trong app đều tuân theo trần đang chọn | Dự kiến |
 
 ## Quy ước chung cho cài đặt DAC
 
@@ -64,18 +64,19 @@ Balance không có thanh ghi riêng. Bản web lấy mã suy hao từ bảng vol
 1. Thêm đường ghi `writeCustomReg` và `writeReg2` theo bundle web, có test byte. Đây là đường truyền tray chưa dùng nên cần kiểm chứng riêng bằng CLI trước khi đưa vào worker.
 2. Kiểm tra việc bật/tắt Eco Mode có ảnh hưởng tới gain, output mode hoặc volume hay không để giao diện phản ánh đúng hành vi đã đo.
 
-## v0.7.0 · Preset theo tai nghe và mức trần
+## v0.7.0 · Hiển thị thay đổi từ nút vật lý
+
+1. Thử trên DAC thật xem bấm nút có tạo sự kiện HID mà app nhận được không. App đã nhận diện và bỏ qua report nút `FE 01` khi ghép phản hồi ([protocol.rs](../tray/src/dc04/protocol.rs)), đây là điểm khởi đầu. Nếu phải đọc định kỳ, đo độ trễ hiển thị, CPU và số lần đọc lúc rảnh trước khi chọn chu kỳ.
+2. Dùng lại lớp hiển thị của v0.4.0. Phân biệt thay đổi từ nút vật lý với lần ghi vừa được app xác nhận để mỗi thao tác chỉ hiện một lần.
+3. Nghiệm thu khi popup đóng, khi giữ nút vật lý và sau khi máy sleep/wake. Khi rút DAC, app dừng đọc thiết bị cũ. Nếu đọc nền gây tải hoặc xung đột với thao tác chỉnh, giữ tính năng ở giai đoạn thử nghiệm.
+4. Popup dùng nền Acrylic của DWM khi Windows bật hiệu ứng trong suốt và tắt tương phản cao, nếu không thì giữ nền đặc. Không thay đổi hành vi volume và cài đặt DAC. Kết quả kiểm chứng ở [dc04pro-v0.7.0-button-validation.md](../research/dc04pro-v0.7.0-button-validation.md).
+
+## v0.8.0 · Preset theo tai nghe và mức trần
 
 1. Cho phép lưu volume và balance hiện tại thành preset có tên, đặt mức trần và chọn preset từ menu chuột phải. Nếu mức lưu vượt trần, giao diện yêu cầu sửa trước khi lưu.
 2. Mức trần áp lên nấc volume chung. Khi balance lệch, kênh to hơn không được vượt mã suy hao tương ứng với trần.
 3. Dùng cùng một bước kiểm tra trần cho slider, con lăn, phím tắt và preset. Chỉ áp volume của preset khi người dùng chủ động chọn. Khi khởi động hoặc cắm lại DAC, đọc mức thực tế trước.
 4. Nghiệm thu bằng hai preset có mức trần khác nhau. Thử mọi cách tăng volume, chuyển preset, khởi động lại và cắm lại DAC. Nếu nút vật lý đưa volume vượt trần, app hiển thị mức thực và cho phép hạ về trần.
-
-## v0.8.0 · Hiển thị thay đổi từ nút vật lý
-
-1. Thử trên DAC thật xem bấm nút có tạo sự kiện HID mà app nhận được không. App đã nhận diện và bỏ qua report nút `FE 01` khi ghép phản hồi ([protocol.rs](../tray/src/dc04/protocol.rs)), đây là điểm khởi đầu. Nếu phải đọc định kỳ, đo độ trễ hiển thị, CPU và số lần đọc lúc rảnh trước khi chọn chu kỳ.
-2. Dùng lại lớp hiển thị của v0.4.0. Phân biệt thay đổi từ nút vật lý với lần ghi vừa được app xác nhận để mỗi thao tác chỉ hiện một lần.
-3. Nghiệm thu khi popup đóng, khi giữ nút vật lý và sau khi máy sleep/wake. Khi rút DAC, app dừng đọc thiết bị cũ. Nếu đọc nền gây tải hoặc xung đột với thao tác chỉnh, giữ tính năng ở giai đoạn thử nghiệm.
 
 ## Việc bắt đầu ngay
 

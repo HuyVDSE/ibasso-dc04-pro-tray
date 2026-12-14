@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const USAGE: &str = "Usage: dc04-cli <list | get [--raw] | fpga | volume-down [--unplug-test] | volume-set <1..99> [--balance <c|L1..L10|R1..R10>] | set-balance <c|L1..L10|R1..R10> | set-gain <low|mid|high> | set-output <normal|boost> | set-filter <fast|slow|ld-fast|ld-slow|nos> | set-eco <off|on> | bench-edge <0|1|100> | --version>\nPrefix get, fpga, volume-set, set-balance, set-gain, set-output, set-filter, or set-eco with --trace to log HID reports to stderr.\nbench-edge is for hardware tests only. Stop playback and unplug headphones first.";
+const USAGE: &str = "Usage: dc04-cli <list | get [--raw] | fpga | volume-down [--unplug-test] | volume-set <1..99> [--balance <c|L1..L10|R1..R10>] | set-balance <c|L1..L10|R1..R10> | set-gain <low|mid|high> | set-output <normal|boost> | set-filter <fast|slow|ld-fast|ld-slow|nos> | set-eco <off|on> | bench-edge <0|1|100> | watch [--seconds <1..600>] [--read] | --version>\nPrefix get, fpga, volume-set, set-balance, set-gain, set-output, set-filter, or set-eco with --trace to log HID reports to stderr.\nbench-edge is for hardware tests only. Stop playback and unplug headphones first.";
 
 enum Command {
     List,
@@ -22,6 +22,7 @@ enum Command {
     SetBalance(Balance),
     SetSetting(DacSetting),
     BenchEdge(u8),
+    Watch { seconds: u64, read: bool },
 }
 
 fn run(command: Command, trace: bool) -> Result<(), Box<dyn Error>> {
@@ -91,6 +92,72 @@ fn run(command: Command, trace: bool) -> Result<(), Box<dyn Error>> {
         }
         Command::BenchEdge(step) => {
             println!("Verified: {}", Device::open(&api)?.bench_edge(step)?);
+        }
+        Command::Watch { seconds, read } => {
+            let device = Device::open(&api)?;
+            let note = if read {
+                "Volume is read after button events."
+            } else {
+                "No reports are sent."
+            };
+            eprintln!(
+                "Watching DC04 Pro input reports for {seconds} s. Press the volume buttons on the DAC now. {note}"
+            );
+            let start = Instant::now();
+            let deadline = start + Duration::from_secs(seconds);
+            let max_poll = Duration::from_millis(250);
+            let read_debounce = Duration::from_millis(150);
+            let mut buffer = [0u8; 256];
+            let mut total = 0usize;
+            let mut buttons = 0usize;
+            let mut pending_read_at: Option<Instant> = None;
+
+            loop {
+                let now = Instant::now();
+                if let Some(read_at) = pending_read_at
+                    && now >= read_at
+                {
+                    pending_read_at = None;
+                    let reading = device.volume_reading()?;
+                    println!("Volume after button: {} ({reading})", reading.step());
+                }
+
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+
+                let mut wait = remaining.min(max_poll);
+                if let Some(read_at) = pending_read_at {
+                    wait = wait.min(read_at.saturating_duration_since(Instant::now()));
+                    if wait.is_zero() {
+                        continue;
+                    }
+                }
+
+                let size = device.watch_input(wait, &mut buffer)?;
+                if size > 0 {
+                    total += 1;
+                    let report = &buffer[..size];
+                    let is_button = dc04::is_button_event(report);
+                    let label = if is_button { "button" } else { "other" };
+                    if is_button {
+                        buttons += 1;
+                        if read {
+                            pending_read_at = Some(Instant::now() + read_debounce);
+                        }
+                    }
+                    println!(
+                        "+{} ms ({size} bytes) {label}: {report:02X?}",
+                        start.elapsed().as_millis()
+                    );
+                }
+            }
+
+            println!("Reports: {total}, button events: {buttons}");
+            if buttons == 0 {
+                println!("No button events were received.");
+            }
         }
         Command::VolumeDown { unplug_test } => {
             let mut resumed_at = None;
@@ -192,6 +259,13 @@ fn main() -> ExitCode {
         ["set-filter", "nos"] => Command::SetSetting(DacSetting::Filter(DigitalFilter::Nos)),
         ["set-eco", "off"] => Command::SetSetting(DacSetting::EcoMode(EcoMode::Off)),
         ["set-eco", "on"] => Command::SetSetting(DacSetting::EcoMode(EcoMode::On)),
+        ["watch", watch_args @ ..] => match parse_watch_args(watch_args) {
+            Some((seconds, read)) => Command::Watch { seconds, read },
+            None => {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
+        },
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -215,6 +289,64 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("{error}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+fn parse_watch_args(args: &[&str]) -> Option<(u64, bool)> {
+    let mut seconds = None;
+    let mut read = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index] {
+            "--read" if !read => {
+                read = true;
+                index += 1;
+            }
+            "--seconds" if seconds.is_none() => {
+                let value = args.get(index + 1)?.parse::<u64>().ok()?;
+                if !(1..=600).contains(&value) {
+                    return None;
+                }
+                seconds = Some(value);
+                index += 2;
+            }
+            _ => return None,
+        }
+    }
+    Some((seconds.unwrap_or(30), read))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_watch_arguments_in_any_order_and_rejects_invalid_values() {
+        assert_eq!(parse_watch_args(&[]), Some((30, false)));
+        assert_eq!(parse_watch_args(&["--read"]), Some((30, true)));
+        assert_eq!(parse_watch_args(&["--seconds", "10"]), Some((10, false)));
+        assert_eq!(
+            parse_watch_args(&["--seconds", "1", "--read"]),
+            Some((1, true))
+        );
+        assert_eq!(
+            parse_watch_args(&["--read", "--seconds", "600"]),
+            Some((600, true))
+        );
+
+        for invalid in [
+            &["--seconds"][..],
+            &["--seconds", "0"][..],
+            &["--seconds", "601"][..],
+            &["--seconds", "-1"][..],
+            &["--seconds", "abc"][..],
+            &["--read", "--read"][..],
+            &["--seconds", "5", "--seconds", "10"][..],
+            &["--trace"][..],
+            &["extra"][..],
+        ] {
+            assert_eq!(parse_watch_args(invalid), None, "{invalid:?}");
         }
     }
 }

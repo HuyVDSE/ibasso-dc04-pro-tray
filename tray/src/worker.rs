@@ -11,6 +11,9 @@ use std::{
 
 const POLL: Duration = Duration::from_millis(350);
 const RETRY: Duration = Duration::from_millis(650);
+const LISTEN: Duration = Duration::from_millis(100);
+const BUTTON_QUIET: Duration = Duration::from_millis(120);
+const BUTTON_MAX_DELAY: Duration = Duration::from_millis(400);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -106,6 +109,8 @@ impl SettingsSnapshot {
 pub enum NudgeOutcome {
     /// DAC readback after the write (or after the read when already at the edge).
     Confirmed(u8),
+    /// DAC readback after a hardware volume button press on the DAC (not an app write).
+    Button(u8),
     /// Channels are unbalanced or outside 1–99; nothing was written.
     Locked,
     /// The nudge transaction failed; carries the error text.
@@ -146,6 +151,8 @@ struct State {
     unsettled: Option<Balance>,
     nudge_seq: u64,
     nudge: Option<NudgeFeedback>,
+    button_first: Option<Instant>,
+    button_last: Option<Instant>,
     visible: bool,
     refresh: bool,
     stop: bool,
@@ -170,9 +177,28 @@ impl State {
             unsettled: None,
             nudge_seq: 0,
             nudge: None,
+            button_first: None,
+            button_last: None,
             visible: false,
             refresh: false,
             stop: false,
+        }
+    }
+
+    fn button_event(&mut self, now: Instant) {
+        if self.visible {
+            return;
+        }
+        self.button_first.get_or_insert(now);
+        self.button_last = Some(now);
+    }
+
+    fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
+        self.refresh = visible;
+        if visible {
+            self.button_first = None;
+            self.button_last = None;
         }
     }
 
@@ -193,6 +219,8 @@ impl State {
         self.pending = None;
         self.pending_balance = None;
         self.pending_nudge = 0;
+        self.button_first = None;
+        self.button_last = None;
     }
 
     fn settings_snapshot(&self) -> SettingsSnapshot {
@@ -259,7 +287,16 @@ impl State {
             return Next::Run(Work::Nudge(delta, self.balance_hint));
         }
         if !self.visible {
-            return Next::Wait(None);
+            if let (Some(first), Some(last)) = (self.button_first, self.button_last) {
+                let read_at = (last + BUTTON_QUIET).min(first + BUTTON_MAX_DELAY);
+                if now >= read_at {
+                    self.button_first = None;
+                    self.button_last = None;
+                    return Next::Run(Work::ButtonRead);
+                }
+                return Next::Run(Work::Listen(LISTEN.min(read_at - now)));
+            }
+            return Next::Run(Work::Listen(LISTEN));
         }
         if self.refresh || now >= due {
             self.refresh = false;
@@ -286,12 +323,22 @@ impl State {
         !self.stop && self.snapshot.epoch == epoch
     }
 
-    fn complete(&mut self, epoch: u64, work: Work, result: Result<Completed, Error>) -> bool {
+    fn complete(
+        &mut self,
+        epoch: u64,
+        work: Work,
+        result: Result<Completed, Error>,
+        now: Instant,
+    ) -> bool {
         if !self.active(epoch) {
             return false;
         }
         match result {
             Ok(Completed::Volume(reading)) | Ok(Completed::VolumeWritten(reading, _)) => {
+                let previous = match self.snapshot.status {
+                    Status::Read(prev) => Some(prev.step()),
+                    _ => None,
+                };
                 let written_balance = match (&result, work) {
                     (Ok(Completed::VolumeWritten(_, balance)), _) => Some(*balance),
                     (_, Work::Write(_, balance) | Work::SetBalance(balance)) => Some(balance),
@@ -316,11 +363,23 @@ impl State {
                         NudgeOutcome::Locked
                     };
                     self.record_nudge(outcome);
+                } else if matches!(work, Work::ButtonRead)
+                    && !self.visible
+                    && previous.is_some()
+                    && previous != Some(reading.step())
+                {
+                    self.record_nudge(NudgeOutcome::Button(reading.step()));
                 }
             }
             Ok(Completed::Setting(setting)) => {
                 self.settings.requested = None;
                 self.settings.last_sent.record(setting);
+            }
+            Ok(Completed::Button(saw_button)) => {
+                if saw_button {
+                    self.button_event(now);
+                }
+                return false;
             }
             Err(error) => {
                 if write_may_have_sent(&error)
@@ -456,9 +515,7 @@ impl Worker {
     }
 
     pub fn visible(&self, visible: bool) {
-        let mut state = self.shared.0.lock().unwrap();
-        state.visible = visible;
-        state.refresh = visible;
+        self.shared.0.lock().unwrap().set_visible(visible);
         self.shared.1.notify_one();
     }
 
@@ -501,6 +558,8 @@ impl Drop for Worker {
 enum Work {
     Open,
     Read,
+    Listen(Duration),
+    ButtonRead,
     Write(u8, Balance),
     SetBalance(Balance),
     Nudge(i32, Option<Balance>),
@@ -511,6 +570,7 @@ enum Completed {
     Volume(VolumeReading),
     VolumeWritten(VolumeReading, Balance),
     Setting(DacSetting),
+    Button(bool),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -558,7 +618,9 @@ fn unsettled_balance(work: Work, error: &Error) -> Option<Balance> {
             Error::UnexpectedReadBack { expected, .. } => expected.balance_with_hint(hint).or(hint),
             _ => hint,
         },
-        Work::Open | Work::Read | Work::WriteSetting(_) => None,
+        Work::Open | Work::Read | Work::Listen(_) | Work::ButtonRead | Work::WriteSetting(_) => {
+            None
+        }
     }
 }
 
@@ -599,6 +661,8 @@ fn run((lock, wake): &(Mutex<State>, Condvar), notify: impl Fn()) {
             // `next` only picks these with an open handle. Never send a report without one.
             (
                 Work::Read
+                | Work::Listen(_)
+                | Work::ButtonRead
                 | Work::Write(_, _)
                 | Work::SetBalance(_)
                 | Work::Nudge(_, _)
@@ -619,7 +683,12 @@ fn run((lock, wake): &(Mutex<State>, Condvar), notify: impl Fn()) {
                         Ok(Completed::Volume(reading))
                     })
             }
-            (Work::Read, Some(device)) => device.volume_reading().map(Completed::Volume),
+            (Work::Read | Work::ButtonRead, Some(device)) => {
+                device.volume_reading().map(Completed::Volume)
+            }
+            (Work::Listen(timeout), Some(device)) => {
+                device.wait_button_event(timeout).map(Completed::Button)
+            }
             (Work::Write(step, balance), Some(device)) => device
                 .set_levels(
                     step,
@@ -647,14 +716,21 @@ fn run((lock, wake): &(Mutex<State>, Condvar), notify: impl Fn()) {
         };
 
         let close = result.is_err();
+        let saw_button = !close
+            && !matches!(work, Work::Listen(_))
+            && device.as_ref().is_some_and(Device::take_button_event);
+        let now = Instant::now();
         {
             let mut state = lock.lock().unwrap();
-            if !state.complete(epoch, work, result) {
+            if !state.complete(epoch, work, result, now) {
                 continue;
+            }
+            if saw_button {
+                state.button_event(now);
             }
             epoch = state.snapshot.epoch;
             // A failed transaction gets a fresh handle after a quiet period.
-            due = Instant::now() + if close { RETRY } else { POLL };
+            due = now + if close { RETRY } else { POLL };
         }
         notify();
         if close {
@@ -752,7 +828,10 @@ mod tests {
         let mut epoch = 0;
         ready(&mut state);
 
-        assert_eq!(state.next(&mut epoch, true, due, due), Next::Wait(None));
+        assert_eq!(
+            state.next(&mut epoch, true, due, due),
+            Next::Run(Work::Listen(LISTEN))
+        );
 
         state.visible = true;
         state.refresh = true;
@@ -777,7 +856,12 @@ mod tests {
         ready(&mut state);
         let gain = DacSetting::Gain(GainLevel::Low);
         assert!(state.submit_setting(0, gain));
-        assert!(state.complete(0, Work::WriteSetting(gain), Err(Error::Timeout)));
+        assert!(state.complete(
+            0,
+            Work::WriteSetting(gain),
+            Err(Error::Timeout),
+            Instant::now(),
+        ));
 
         let view = state.view();
         assert_eq!(view.volume.epoch, view.settings.epoch);
@@ -837,6 +921,7 @@ mod tests {
             0,
             Work::WriteSetting(DacSetting::Gain(GainLevel::Mid)),
             Ok(Completed::Setting(DacSetting::Gain(GainLevel::Mid))),
+            Instant::now(),
         ));
         let sent = state.settings_snapshot();
         assert!(sent.can_set());
@@ -877,6 +962,7 @@ mod tests {
             0,
             Work::WriteSetting(DacSetting::Gain(GainLevel::Low)),
             Ok(Completed::Setting(DacSetting::Gain(GainLevel::Low))),
+            Instant::now(),
         );
         assert!(state.submit_setting(0, DacSetting::Gain(GainLevel::High)));
         assert_eq!(
@@ -893,6 +979,7 @@ mod tests {
                 previous_reply: Some((0x15, 0x60)),
                 source: Box::new(Error::Timeout),
             }),
+            Instant::now(),
         ));
         let failed = state.settings_snapshot();
         assert_eq!(failed.status, Status::Sync);
@@ -912,6 +999,7 @@ mod tests {
                 reg_10: 0x5c,
                 reg_11: 0x5c
             })),
+            Instant::now(),
         ));
         let recovered = state.settings_snapshot();
         assert!(recovered.can_set());
@@ -940,6 +1028,7 @@ mod tests {
             1,
             Work::WriteSetting(DacSetting::Gain(GainLevel::Low)),
             Ok(Completed::Setting(DacSetting::Gain(GainLevel::Low))),
+            Instant::now(),
         );
         assert!(state.submit_setting(1, DacSetting::Gain(GainLevel::High)));
         assert_eq!(
@@ -964,6 +1053,7 @@ mod tests {
                 1,
                 Work::WriteSetting(DacSetting::Gain(GainLevel::High)),
                 late,
+                Instant::now(),
             ));
         }
         let current = state.settings_snapshot();
@@ -998,7 +1088,12 @@ mod tests {
         let boost = DacSetting::OutputMode(OutputMode::Boost);
         assert!(state.submit_setting(0, boost));
         assert_eq!(state.settings.pending.take(), Some(boost));
-        assert!(state.complete(0, Work::WriteSetting(boost), Ok(Completed::Setting(boost)),));
+        assert!(state.complete(
+            0,
+            Work::WriteSetting(boost),
+            Ok(Completed::Setting(boost)),
+            Instant::now(),
+        ));
         let snapshot = state.settings_snapshot();
         assert_eq!(
             snapshot.last_sent.get(SettingKind::OutputMode),
@@ -1025,6 +1120,7 @@ mod tests {
                 0,
                 Work::WriteSetting(setting),
                 Ok(Completed::Setting(setting)),
+                Instant::now(),
             ));
         }
         let before_error = state.settings_snapshot();
@@ -1054,6 +1150,7 @@ mod tests {
                 previous_reply: None,
                 source: Box::new(Error::Timeout),
             }),
+            Instant::now(),
         ));
         let failed = state.settings_snapshot();
         assert_eq!(failed.last_sent.get(SettingKind::Gain), None);
@@ -1085,8 +1182,18 @@ mod tests {
         state.invalidate(Status::Reading);
         ready(&mut state);
 
-        assert!(!state.complete(0, Work::WriteSetting(boost), Ok(Completed::Setting(boost)),));
-        assert!(!state.complete(0, Work::WriteSetting(boost), Err(Error::Timeout)));
+        assert!(!state.complete(
+            0,
+            Work::WriteSetting(boost),
+            Ok(Completed::Setting(boost)),
+            Instant::now(),
+        ));
+        assert!(!state.complete(
+            0,
+            Work::WriteSetting(boost),
+            Err(Error::Timeout),
+            Instant::now(),
+        ));
         let snapshot = state.settings_snapshot();
         assert_eq!(snapshot.epoch, 1);
         assert_eq!(snapshot.last_sent.get(SettingKind::OutputMode), None);
@@ -1254,7 +1361,10 @@ mod tests {
             Next::Run(Work::Nudge(3, Some(Balance::CENTER)))
         );
         assert_eq!(state.pending_nudge, 0);
-        assert_eq!(state.next(&mut epoch, true, now, now), Next::Wait(None));
+        assert_eq!(
+            state.next(&mut epoch, true, now, now),
+            Next::Run(Work::Listen(LISTEN))
+        );
 
         assert!(state.nudge(0, 60));
         assert!(state.nudge(0, 60));
@@ -1286,7 +1396,10 @@ mod tests {
             state.next(&mut epoch, true, now, now),
             Next::Run(Work::Write(42, Balance::CENTER))
         );
-        assert_eq!(state.next(&mut epoch, true, now, now), Next::Wait(None));
+        assert_eq!(
+            state.next(&mut epoch, true, now, now),
+            Next::Run(Work::Listen(LISTEN))
+        );
 
         assert!(state.submit(0, 99));
         assert!(state.nudge(0, 5));
@@ -1312,7 +1425,10 @@ mod tests {
             state.next(&mut epoch, true, now, now),
             Next::Run(Work::Write(50, Balance::CENTER))
         );
-        assert_eq!(state.next(&mut epoch, true, now, now), Next::Wait(None));
+        assert_eq!(
+            state.next(&mut epoch, true, now, now),
+            Next::Run(Work::Listen(LISTEN))
+        );
     }
 
     #[test]
@@ -1352,6 +1468,7 @@ mod tests {
         let mut state = State::new();
         ready(&mut state);
 
+        let now = Instant::now();
         // Confirmed when adjustable.
         let reading = VolumeReading {
             reg_10: 0x5c,
@@ -1361,6 +1478,7 @@ mod tests {
             0,
             Work::Nudge(1, Some(Balance::CENTER)),
             Ok(Completed::Volume(reading)),
+            now,
         ));
         assert_eq!(
             state.view().nudge,
@@ -1379,6 +1497,7 @@ mod tests {
             0,
             Work::Nudge(1, Some(Balance::CENTER)),
             Ok(Completed::Volume(uninferrable)),
+            now,
         ));
         assert_eq!(
             state.view().nudge,
@@ -1395,6 +1514,7 @@ mod tests {
             failed_epoch,
             Work::Nudge(1, Some(Balance::CENTER)),
             Err(Error::Timeout),
+            now,
         ));
         assert_eq!(state.snapshot.epoch, failed_epoch + 1);
         assert_eq!(state.pending_nudge, 0);
@@ -1411,11 +1531,13 @@ mod tests {
             0,
             Work::Nudge(1, Some(Balance::CENTER)),
             Ok(Completed::Volume(reading)),
+            now,
         ));
         assert!(!state.complete(
             0,
             Work::Nudge(1, Some(Balance::CENTER)),
             Err(Error::Timeout),
+            now,
         ));
         assert_eq!(state.nudge_seq, 3);
         assert_eq!(
@@ -1442,6 +1564,7 @@ mod tests {
                 reg_10: 0x5c,
                 reg_11: 0x5c,
             })),
+            now,
         ));
         let expected = Some(NudgeFeedback {
             seq: 1,
@@ -1664,6 +1787,7 @@ mod tests {
         let mut state = State::new();
         state.confirm(VolumeReading::for_levels(28, l3));
 
+        let now = Instant::now();
         // Pre-write errors do not set unsettled.
         for pre_write_err in [
             Error::ReadBeforeWrite(Box::new(Error::Timeout)),
@@ -1676,7 +1800,7 @@ mod tests {
             Error::AtMinimum,
         ] {
             let epoch = state.snapshot.epoch;
-            assert!(state.complete(epoch, Work::Write(29, l3), Err(pre_write_err)));
+            assert!(state.complete(epoch, Work::Write(29, l3), Err(pre_write_err), now));
             assert_eq!(state.unsettled, None);
             assert_eq!(state.snapshot.status, Status::Sync);
             state.confirm(VolumeReading::for_levels(28, l3));
@@ -1691,6 +1815,7 @@ mod tests {
                 command: 0x10,
                 source: Box::new(Error::Timeout),
             }),
+            now,
         ));
         assert_eq!(state.unsettled, Some(l3));
         assert_eq!(state.snapshot.status, Status::Sync);
@@ -1701,7 +1826,7 @@ mod tests {
             reg_11: VolumeReading::for_levels(28, l3).reg_11,
         };
         let sync_epoch = state.snapshot.epoch;
-        assert!(state.complete(sync_epoch, Work::Open, Ok(Completed::Volume(partial))));
+        assert!(state.complete(sync_epoch, Work::Open, Ok(Completed::Volume(partial)), now,));
         assert_eq!(state.snapshot.balance, BalanceState::NeedsSync);
         assert_eq!(state.unsettled, Some(l3));
 
@@ -1710,6 +1835,7 @@ mod tests {
             sync_epoch,
             Work::Nudge(1, Some(l3)),
             Ok(Completed::Volume(partial)),
+            now,
         ));
         assert_eq!(state.unsettled, Some(l3));
         assert_eq!(state.snapshot.balance, BalanceState::NeedsSync);
@@ -1726,6 +1852,7 @@ mod tests {
             sync_epoch,
             Work::SetBalance(Balance::CENTER),
             Ok(Completed::VolumeWritten(centered, Balance::CENTER)),
+            now,
         ));
         assert_eq!(state.snapshot.balance, BalanceState::Known(Balance::CENTER));
         assert_eq!(state.balance_hint, Some(Balance::CENTER));
@@ -1742,6 +1869,7 @@ mod tests {
                 command: 0x10,
                 source: Box::new(Error::Timeout),
             }),
+            now,
         ));
         assert_eq!(state.unsettled, Some(l3));
 
@@ -1753,6 +1881,7 @@ mod tests {
             next_epoch,
             Work::Nudge(1, Some(l3)),
             Ok(Completed::VolumeWritten(written, r2)),
+            now,
         ));
         assert_eq!(state.snapshot.balance, BalanceState::Known(r2));
         assert_eq!(state.balance_hint, Some(r2));
@@ -1761,5 +1890,251 @@ mod tests {
             state.view().nudge.map(|f| f.outcome),
             Some(NudgeOutcome::Confirmed(29))
         );
+    }
+
+    #[test]
+    fn hidden_without_handle_never_listens_or_reads_button() {
+        let now = Instant::now();
+        let due = now + RETRY;
+        let mut state = State::new();
+        let mut epoch = 0;
+        ready(&mut state);
+        state.button_event(now);
+
+        assert_eq!(
+            state.next(&mut epoch, false, now, due),
+            Next::Wait(Some(RETRY))
+        );
+        assert_eq!(
+            state.next(&mut epoch, false, now + BUTTON_MAX_DELAY, due),
+            Next::Wait(Some(due - (now + BUTTON_MAX_DELAY)))
+        );
+        assert_eq!(
+            state.next(&mut epoch, false, due, due),
+            Next::Run(Work::Open)
+        );
+    }
+
+    #[test]
+    fn scheduler_prioritizes_writes_and_nudges_before_button_read() {
+        let now = Instant::now();
+        let mut state = State::new();
+        let mut epoch = 0;
+        ready(&mut state);
+
+        let nos = DacSetting::Filter(DigitalFilter::Nos);
+        let r2 = Balance::new(2).unwrap();
+        assert!(state.submit_setting(0, nos));
+        assert!(state.submit_balance(0, r2));
+        assert!(state.submit(0, 29));
+        state.pending_nudge = 2;
+        state.button_event(now);
+
+        let after_quiet = now + BUTTON_QUIET;
+        assert_eq!(
+            state.next(&mut epoch, true, after_quiet, after_quiet),
+            Next::Run(Work::WriteSetting(nos))
+        );
+        assert_eq!(
+            state.next(&mut epoch, true, after_quiet, after_quiet),
+            Next::Run(Work::SetBalance(r2))
+        );
+        assert_eq!(
+            state.next(&mut epoch, true, after_quiet, after_quiet),
+            Next::Run(Work::Write(29, Balance::CENTER))
+        );
+        assert_eq!(
+            state.next(&mut epoch, true, after_quiet, after_quiet),
+            Next::Run(Work::Nudge(2, Some(Balance::CENTER)))
+        );
+        assert_eq!(
+            state.next(&mut epoch, true, after_quiet, after_quiet),
+            Next::Run(Work::ButtonRead)
+        );
+        assert_eq!(state.button_first, None);
+        assert_eq!(state.button_last, None);
+    }
+
+    #[test]
+    fn button_debounce_waits_for_quiet_period_and_caps_at_max_delay() {
+        let t0 = Instant::now();
+        let mut state = State::new();
+        let mut epoch = 0;
+        ready(&mut state);
+
+        // Single button event at t0: Listen(min(LISTEN, remaining)) until t0 + BUTTON_QUIET.
+        state.button_event(t0);
+        assert_eq!(
+            state.next(&mut epoch, true, t0, t0),
+            Next::Run(Work::Listen(LISTEN))
+        );
+        assert_eq!(
+            state.next(&mut epoch, true, t0 + Duration::from_millis(50), t0),
+            Next::Run(Work::Listen(Duration::from_millis(70)))
+        );
+        assert_eq!(
+            state.next(&mut epoch, true, t0 + BUTTON_QUIET, t0),
+            Next::Run(Work::ButtonRead)
+        );
+        assert_eq!(state.button_first, None);
+        assert_eq!(state.button_last, None);
+
+        // Continuous button events every 50 ms (held button) trigger ButtonRead by t0 + BUTTON_MAX_DELAY.
+        state.button_event(t0);
+        for ms in [50, 100, 150, 200, 250, 300, 350] {
+            let t = t0 + Duration::from_millis(ms);
+            state.button_event(t);
+            let next = state.next(&mut epoch, true, t, t);
+            let remaining = (t0 + BUTTON_MAX_DELAY) - t;
+            assert_eq!(
+                next,
+                Next::Run(Work::Listen(LISTEN.min(remaining))),
+                "at {ms} ms"
+            );
+        }
+        let deadline = t0 + BUTTON_MAX_DELAY;
+        state.button_event(deadline);
+        assert_eq!(
+            state.next(&mut epoch, true, deadline, deadline),
+            Next::Run(Work::ButtonRead)
+        );
+        assert_eq!(state.button_first, None);
+        assert_eq!(state.button_last, None);
+    }
+
+    #[test]
+    fn visible_ignores_and_clears_pending_button_events() {
+        let now = Instant::now();
+        let mut state = State::new();
+        ready(&mut state);
+
+        state.button_event(now);
+        assert_eq!(state.button_first, Some(now));
+        assert_eq!(state.button_last, Some(now));
+
+        // Opening the popup clears pending button events and requests a refresh read.
+        state.set_visible(true);
+        assert!(state.visible);
+        assert!(state.refresh);
+        assert_eq!(state.button_first, None);
+        assert_eq!(state.button_last, None);
+
+        // Button events while visible are ignored.
+        state.button_event(now + Duration::from_millis(20));
+        assert_eq!(state.button_first, None);
+        assert_eq!(state.button_last, None);
+
+        // Hiding the popup allows button events to be recorded again.
+        state.set_visible(false);
+        assert!(!state.visible);
+        assert!(!state.refresh);
+        let later = now + Duration::from_millis(40);
+        state.button_event(later);
+        assert_eq!(state.button_first, Some(later));
+        assert_eq!(state.button_last, Some(later));
+    }
+
+    #[test]
+    fn complete_button_read_publishes_only_real_hidden_step_changes() {
+        let now = Instant::now();
+        let mut state = State::new();
+
+        // Previous status not Read (initial Reading): no feedback published.
+        let step_28 = VolumeReading::for_levels(28, Balance::CENTER);
+        assert!(state.complete(0, Work::ButtonRead, Ok(Completed::Volume(step_28)), now));
+        assert_eq!(state.snapshot.status, Status::Read(step_28));
+        assert_eq!(state.view().nudge, None);
+
+        // Hidden and step changed 28 -> 31: publishes Button(31) and increments seq.
+        let step_31 = VolumeReading::for_levels(31, Balance::CENTER);
+        assert!(state.complete(0, Work::ButtonRead, Ok(Completed::Volume(step_31)), now));
+        assert_eq!(state.snapshot.status, Status::Read(step_31));
+        assert_eq!(
+            state.view().nudge,
+            Some(NudgeFeedback {
+                seq: 1,
+                outcome: NudgeOutcome::Button(31),
+            })
+        );
+
+        // Step unchanged (still 31): no new feedback.
+        assert!(state.complete(0, Work::ButtonRead, Ok(Completed::Volume(step_31)), now));
+        assert_eq!(state.nudge_seq, 1);
+
+        // While visible: step changes 31 -> 32, but no OSD feedback is published.
+        state.set_visible(true);
+        let step_32 = VolumeReading::for_levels(32, Balance::CENTER);
+        assert!(state.complete(0, Work::ButtonRead, Ok(Completed::Volume(step_32)), now));
+        assert_eq!(state.snapshot.status, Status::Read(step_32));
+        assert_eq!(state.nudge_seq, 1);
+
+        // Stale epoch: ignored completely.
+        state.set_visible(false);
+        let step_35 = VolumeReading::for_levels(35, Balance::CENTER);
+        assert!(!state.complete(99, Work::ButtonRead, Ok(Completed::Volume(step_35)), now));
+        assert_eq!(state.snapshot.status, Status::Read(step_32));
+        assert_eq!(state.nudge_seq, 1);
+    }
+
+    #[test]
+    fn complete_listen_returns_false_and_records_button_events() {
+        let now = Instant::now();
+        let mut state = State::new();
+        ready(&mut state);
+        let before_status = state.snapshot.status;
+
+        assert!(!state.complete(0, Work::Listen(LISTEN), Ok(Completed::Button(false)), now,));
+        assert_eq!(state.snapshot.status, before_status);
+        assert_eq!(state.view().nudge, None);
+        assert_eq!(state.button_first, None);
+        assert_eq!(state.button_last, None);
+
+        assert!(!state.complete(0, Work::Listen(LISTEN), Ok(Completed::Button(true)), now,));
+        assert_eq!(state.snapshot.status, before_status);
+        assert_eq!(state.view().nudge, None);
+        assert_eq!(state.button_first, Some(now));
+        assert_eq!(state.button_last, Some(now));
+    }
+
+    #[test]
+    fn complete_listen_and_button_read_errors_sync_and_clear_pending_button() {
+        let now = Instant::now();
+        for work in [Work::Listen(LISTEN), Work::ButtonRead] {
+            let mut state = State::new();
+            ready(&mut state);
+            state.button_event(now);
+            let epoch = state.snapshot.epoch;
+
+            assert!(state.complete(epoch, work, Err(Error::Timeout), now));
+            assert_eq!(state.snapshot.status, Status::Sync);
+            assert_eq!(state.snapshot.epoch, epoch + 1);
+            assert_eq!(state.button_first, None);
+            assert_eq!(state.button_last, None);
+            assert_eq!(state.unsettled, None);
+        }
+    }
+
+    #[test]
+    fn button_read_matching_recent_app_nudge_does_not_duplicate_feedback() {
+        let now = Instant::now();
+        let mut state = State::new();
+        ready(&mut state);
+
+        let step_31 = VolumeReading::for_levels(31, Balance::CENTER);
+        assert!(state.complete(
+            0,
+            Work::Nudge(3, Some(Balance::CENTER)),
+            Ok(Completed::VolumeWritten(step_31, Balance::CENTER)),
+            now,
+        ));
+        let expected = Some(NudgeFeedback {
+            seq: 1,
+            outcome: NudgeOutcome::Confirmed(31),
+        });
+        assert_eq!(state.view().nudge, expected);
+
+        assert!(state.complete(0, Work::ButtonRead, Ok(Completed::Volume(step_31)), now));
+        assert_eq!(state.nudge_seq, 1);
+        assert_eq!(state.view().nudge, expected);
     }
 }

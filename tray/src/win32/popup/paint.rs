@@ -95,9 +95,19 @@ impl Formats {
     }
 }
 
+/// How a paint pass treats pixels it leaves uncovered.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::win32) enum Surface {
+    /// Every pixel is painted opaque; text keeps ClearType.
+    Opaque,
+    /// Alpha reaches the window, so cleared pixels show the DWM backdrop; text is grayscale.
+    Backdrop,
+}
+
 pub(in crate::win32) struct Painter {
     factory: ID2D1Factory,
-    target: Cell<Option<ID2D1DCRenderTarget>>,
+    opaque: Cell<Option<ID2D1DCRenderTarget>>,
+    backdrop: Cell<Option<ID2D1DCRenderTarget>>,
     formats: Formats,
 }
 
@@ -105,21 +115,31 @@ impl Painter {
     pub fn new() -> Result<Self> {
         let factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
         Ok(Self {
-            target: Cell::new(Some(Self::create_target(&factory)?)),
+            opaque: Cell::new(Some(Self::create_target(&factory, Surface::Opaque)?)),
+            backdrop: Cell::new(None),
             factory,
             formats: Formats::new()?,
         })
     }
 
-    fn create_target(factory: &ID2D1Factory) -> Result<ID2D1DCRenderTarget> {
+    fn create_target(factory: &ID2D1Factory, surface: Surface) -> Result<ID2D1DCRenderTarget> {
+        let alpha_mode = match surface {
+            Surface::Opaque => D2D1_ALPHA_MODE_IGNORE,
+            Surface::Backdrop => D2D1_ALPHA_MODE_PREMULTIPLIED,
+        };
         unsafe {
-            factory.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
+            let target = factory.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                    alphaMode: alpha_mode,
                 },
                 ..Default::default()
-            })
+            })?;
+            if surface == Surface::Backdrop {
+                // ClearType needs an opaque destination.
+                target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            }
+            Ok(target)
         }
     }
 
@@ -142,12 +162,23 @@ impl Painter {
     }
 
     pub fn draw(&self, dc: HDC, rect: RECT, dpi: u32, paint: impl Fn(&Canvas<'_>)) -> Result<()> {
-        let result = self.draw_once(dc, rect, dpi, &paint);
+        self.draw_on(Surface::Opaque, dc, rect, dpi, paint)
+    }
+
+    pub fn draw_on(
+        &self,
+        surface: Surface,
+        dc: HDC,
+        rect: RECT,
+        dpi: u32,
+        paint: impl Fn(&Canvas<'_>),
+    ) -> Result<()> {
+        let result = self.draw_once(surface, dc, rect, dpi, &paint);
         if result
             .as_ref()
             .is_err_and(|error| error.code() == D2DERR_RECREATE_TARGET)
         {
-            return self.draw_once(dc, rect, dpi, paint);
+            return self.draw_once(surface, dc, rect, dpi, paint);
         }
         result
     }
@@ -155,14 +186,19 @@ impl Painter {
     // The paint DC is borrowed only for this pass; a failed target is dropped.
     fn draw_once(
         &self,
+        surface: Surface,
         dc: HDC,
         rect: RECT,
         dpi: u32,
         paint: impl FnOnce(&Canvas<'_>),
     ) -> Result<()> {
-        let target = match self.target.take() {
+        let slot = match surface {
+            Surface::Opaque => &self.opaque,
+            Surface::Backdrop => &self.backdrop,
+        };
+        let target = match slot.take() {
             Some(target) => target,
-            None => Self::create_target(&self.factory)?,
+            None => Self::create_target(&self.factory, surface)?,
         };
         unsafe {
             target.BindDC(dc, &rect)?;
@@ -177,7 +213,7 @@ impl Painter {
             });
             target.EndDraw(None, None)?;
         }
-        self.target.set(Some(target));
+        slot.set(Some(target));
         Ok(())
     }
 }
@@ -201,6 +237,11 @@ impl Canvas<'_> {
 
     pub fn clear(&self, rgb: u32) {
         unsafe { self.target.Clear(Some(&color(rgb))) };
+    }
+
+    /// Clears to fully transparent; only meaningful on a `Surface::Backdrop` pass.
+    pub fn clear_transparent(&self) {
+        unsafe { self.target.Clear(Some(&D2D1_COLOR_F::default())) };
     }
 
     pub fn text(&self, text: &[u16], role: TextRole, rect: RECT, rgb: u32) {
