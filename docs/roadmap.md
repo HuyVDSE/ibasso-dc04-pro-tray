@@ -1,6 +1,6 @@
 # Roadmap iBasso DC04 Pro Tray
 
-Bản đã phát hành mới nhất là v0.6.0. App có popup chỉnh volume phần cứng từ 1–99, tự nhận lại DAC khi cắm lại, tùy chọn chạy cùng Windows, chọn Gain Level, Output Mode, Digital Filter, Channel Balance, Eco Mode ngay trong popup và chỉnh volume bằng phím tắt toàn cục. Mỗi mốc tính năng mới tăng số giữa và bắt đầu ở v0.x.0. Các bản v0.x.y với y ≥ 1 dành cho sửa lỗi hoặc cải tiến nhỏ của mốc đó. Thứ tự ưu tiên là các cài đặt DAC dùng chung cách ghi với gain, sau đó tới phím tắt dùng hằng ngày, rồi mới tới những điều khiển cần đường ghi mới.
+Bản đã phát hành mới nhất là v0.7.0. App có popup chỉnh volume phần cứng từ 1–99, tự nhận lại DAC khi cắm lại, tùy chọn chạy cùng Windows, chọn Gain Level, Output Mode, Digital Filter, Channel Balance, Eco Mode ngay trong popup, chỉnh volume bằng phím tắt toàn cục và thấy mức volume khi bấm nút trên thân DAC. Popup dùng nền Acrylic của Windows 11. Mỗi mốc tính năng mới tăng số giữa và bắt đầu ở v0.x.0. Các bản v0.x.y với y ≥ 1 dành cho sửa lỗi hoặc cải tiến nhỏ của mốc đó. Thứ tự ưu tiên là các cài đặt DAC dùng chung cách ghi với gain, sau đó tới phím tắt dùng hằng ngày, rồi mới tới những điều khiển cần đường ghi mới.
 
 | Mốc | Người dùng làm được gì? | Điều kiện để phát hành | Trạng thái |
 | --- | --- | --- | --- |
@@ -10,7 +10,7 @@ Bản đã phát hành mới nhất là v0.6.0. App có popup chỉnh volume ph�
 | v0.4.0 | Chỉnh volume bằng phím tắt và thấy mức DAC vừa xác nhận | Phím tắt và lớp hiển thị hoạt động khi popup đóng, kể cả sau khi cắm lại DAC | Đã phát hành |
 | v0.5.0 | Chỉnh Channel Balance và vẫn chỉnh được volume khi balance lệch | Mọi đường ghi volume giữ đúng balance, đọc lại khớp cả hai kênh | Đã phát hành |
 | v0.6.0 | Bật/tắt Eco Mode | Đường ghi mới được kiểm chứng trên DAC thật | Đã phát hành |
-| v0.7.0 | Thấy mức volume khi bấm nút trên thân DAC. Popup có nền Acrylic của Windows 11 | Đọc đúng thay đổi khi popup đóng với chi phí chạy nền chấp nhận được. Popup Acrylic đúng ở theme sáng/tối, khi tắt transparency, tương phản cao và DPI 150% | Dự kiến |
+| v0.7.0 | Thấy mức volume khi bấm nút trên thân DAC. Popup có nền Acrylic của Windows 11 | Đọc đúng thay đổi khi popup đóng với chi phí chạy nền chấp nhận được. Popup Acrylic đúng ở theme sáng/tối, khi tắt transparency, tương phản cao và DPI 150% | Đã phát hành |
 | v0.8.0 | Chọn tai nghe trong menu để áp dụng volume và mức trần đã lưu | Mọi đường chỉnh volume trong app đều tuân theo trần đang chọn | Dự kiến |
 
 ## Quy ước chung cho cài đặt DAC
